@@ -2,7 +2,8 @@
 # Build Kipimo.app for Apple silicon and sign it (Developer ID, hardened runtime).
 #   scripts/bundle.sh             build + sign into dist/Kipimo.app
 #   scripts/bundle.sh --install   also copy to /Applications and relaunch
-#   scripts/bundle.sh --notarize  also notarize and zip for release (keychain profile $NOTARY_PROFILE, default piedol-notary)
+#   scripts/bundle.sh --notarize  also notarize it, zip it for updates and make the disk image for new installs
+#                                 (keychain profile $NOTARY_PROFILE, default piedol-notary)
 set -euo pipefail
 cd "${0:A:h}/.."
 
@@ -65,6 +66,7 @@ if (( NOTARIZE )); then
   rm -f dist/Kipimo-notarize.zip
   ditto -c -k --keepParent "$APP" dist/Kipimo-macOS-arm64.zip
   echo "Notarized: dist/Kipimo-macOS-arm64.zip"
+  scripts/make-dmg.sh "$APP" dist/Kipimo-macOS-arm64.dmg "#70f8bc" "$IDENTITY" --notarize "$PROFILE"
 fi
 
 echo "Built $APP ($(du -sh "$APP" | cut -f1), binary $(du -h "$APP/Contents/MacOS/Kipimo" | cut -f1), $(lipo -archs "$APP/Contents/MacOS/Kipimo"))"

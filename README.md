@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/piedol/kipimo/releases/latest/download/Kipimo-macOS-arm64.zip"><img src="assets/readme/download-mac.svg" height="56" alt="Download for Mac"></a>
+  <a href="https://github.com/piedol/kipimo/releases/latest/download/Kipimo-macOS-arm64.dmg"><img src="assets/readme/download-mac.svg" height="56" alt="Download for Mac"></a>
 </p>
 
 <p align="center">
@@ -165,7 +165,7 @@ Once a week (Sunday at 10:00 unless you change it), Kipimo sends a notification 
 
 ## Install
 
-Download [Kipimo-macOS-arm64.zip](https://github.com/piedol/kipimo/releases/latest/download/Kipimo-macOS-arm64.zip) from the [latest release](https://github.com/piedol/kipimo/releases/latest). It needs a Mac with Apple silicon and macOS 15 or later. Unzip it, drag **Kipimo** into Applications and open it. Kipimo is signed and notarized by Apple.
+Download [Kipimo-macOS-arm64.dmg](https://github.com/piedol/kipimo/releases/latest/download/Kipimo-macOS-arm64.dmg) from the [latest release](https://github.com/piedol/kipimo/releases/latest). It needs a Mac with Apple silicon and macOS 15 or later. Open it, drag **Kipimo** onto the Applications folder in its window, and open Kipimo from Applications. Kipimo is signed and notarized by Apple.
 
 ### Build from source
 
@@ -244,7 +244,7 @@ The tools run in a separate process that quits when their window closes, so the 
 | No notifications arrive | Check System Settings › Notifications › Kipimo, then click **Send a Test Notification** in Settings › Alerts. |
 | You removed something you need | Open the Trash in Finder, select the item and choose **Put Back**. |
 | Battery watts or CPU temperature are missing | macOS didn't report them on this Mac. The rest of the panel keeps working. |
-| An update opens the release page instead of installing | Your account can't make changes in the folder Kipimo is in. Download the zip from that page and drag **Kipimo** into Applications. |
+| An update opens the release page instead of installing | Your account can't make changes in the folder Kipimo is in. Download the disk image from that page and drag **Kipimo** onto Applications. |
 
 ## Development
 
@@ -271,6 +271,8 @@ TMPDIR=/tmp/kipimo-update KIPIMO_UPDATE_TEST=install KIPIMO_LOG=1 /path/to/Kipim
 ```
 
 It opens the tools window, checks GitHub and installs a newer release without asking, closing the tools window first. The separate `TMPDIR` keeps it from finding the installed Kipimo's lock file and quitting. `KIPIMO_UPDATE_FEED=<url>` reads the release from that URL instead of GitHub.
+
+For a release, `scripts/bundle.sh --notarize` notarizes Kipimo, zips it as `dist/Kipimo-macOS-arm64.zip`, which installed copies update from, and makes `dist/Kipimo-macOS-arm64.dmg` for new installs. The disk image opens to a window with Kipimo, an arrow and the Applications folder, and needs [dmgbuild](https://github.com/dmgbuild/dmgbuild), installed once with `python3 -m venv ~/.local/share/dmgbuild-venv && ~/.local/share/dmgbuild-venv/bin/pip install dmgbuild`. `scripts/make-dmg.sh` and its two helper scripts are shared with piedol's other Mac apps and kept the same in each.
 
 ### Translations
 
