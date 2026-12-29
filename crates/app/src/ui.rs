@@ -171,6 +171,34 @@ pub fn app(mtm: MainThreadMarker) -> Retained<NSApplication> {
     NSApplication::sharedApplication(mtm)
 }
 
+/// A screenshot run (development builds): windows draw but stay out of sight, and never take
+/// the focus from whoever is using the Mac. `KIPIMO_SHOTS_FRONT=1` shows them after all, for
+/// pictures of an active window.
+pub fn unseen() -> bool {
+    #[cfg(dev)]
+    return crate::shots::folder().is_some() && std::env::var_os("KIPIMO_SHOTS_FRONT").is_none();
+    #[cfg(not(dev))]
+    false
+}
+
+/// Make Kipimo the active app.
+pub fn activate() {
+    if !unseen() {
+        app(crate::util::mtm()).activate();
+    }
+}
+
+/// Put a window in front, with the focus.
+pub fn show_window(w: &objc2_app_kit::NSWindow) {
+    if unseen() {
+        w.setAlphaValue(0.0);
+        w.setIgnoresMouseEvents(true);
+        w.orderFrontRegardless();
+    } else {
+        w.makeKeyAndOrderFront(None);
+    }
+}
+
 pub fn set_app_delegate(mtm: MainThreadMarker) {
     let c = controller(mtm);
     app(mtm).setDelegate(Some(ProtocolObject::from_ref(&*c)));

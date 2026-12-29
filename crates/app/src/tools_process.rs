@@ -65,7 +65,7 @@ static CHILD: Mutex<Option<Handle>> = Mutex::new(None);
 /// Show a page (or review leftovers) in the tools process, starting it if needed.
 pub fn send(command: &str) {
     // We just got the user's click, so we may activate; then hand activation to the child.
-    crate::ui::app(util::mtm()).activate();
+    crate::ui::activate();
     let mut slot = CHILD.lock().unwrap();
     if let Some(h) = slot.as_mut() {
         let alive = matches!(h.child.try_wait(), Ok(None));
@@ -128,7 +128,7 @@ fn yield_to(pid: u32, tries: u32) {
 fn from_child(line: &str) {
     if let Some(json) = line.strip_prefix(INSIGHTS) {
         if let Ok(s) = serde_json::from_str::<Summary>(json) {
-            insights::merge(s);
+            insights::learn(s);
         }
     } else if let Some(id) = line.strip_prefix(REVIEWED) {
         insights::leftovers_reviewed(id.trim());
@@ -208,7 +208,6 @@ static FIRST: Mutex<Option<String>> = Mutex::new(None);
 
 /// `applicationDidFinishLaunching:` in the tools process.
 pub fn child_launched() {
-    crate::pages::register();
     if let Some(cmd) = FIRST.lock().unwrap().take() {
         execute(&cmd);
     }
@@ -277,10 +276,11 @@ fn windows_open() -> bool {
 }
 
 /// Quitting now would cut something short: a Trash job or its Put Back records, a Download
-/// and Replace, or a confirmation on screen.
+/// and Replace, a maintenance task, or a confirmation on screen.
 fn busy() -> bool {
     !crate::trash_guard::remaining().is_zero()
         || crate::pages::startup::replacing()
+        || crate::pages::maintenance::running()
         || crate::ui::app(util::mtm()).modalWindow().is_some()
 }
 

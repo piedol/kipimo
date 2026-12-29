@@ -1,11 +1,6 @@
 //! Things a button, a recommendation or a notification click can do. Each has
 //! a string key so it can ride in a notification's `userInfo`.
-//!
-//! The integration step adds its own with [`Action::Custom`] and
-//! [`register_custom`]: e.g. `Action::Custom("leftovers:com.zoom.us".into())`
-//! with a handler registered under `"leftovers"`.
 
-use std::cell::RefCell;
 use std::path::PathBuf;
 
 use objc2_app_kit::NSWorkspace;
@@ -18,13 +13,19 @@ use crate::util::{self, ns};
 pub enum Action {
     OpenPanel,
     OpenTools(Tab),
+    /// Open Space and scan this folder.
+    ScanFolder(PathBuf),
     OpenSettings,
-    /// Open the Trash in Finder (emptying it stays Finder's job, with its own confirmation).
-    OpenTrash,
+    /// Empty the Trash, after asking.
+    EmptyTrash,
     Reveal(PathBuf),
     OpenUrl(String),
-    /// `name` or `name:argument`, routed to a handler from [`register_custom`].
-    Custom(String),
+    /// Review what an app moved to the Trash left behind, by its bundle ID.
+    ReviewLeftovers(String),
+    /// Check for a new Kipimo and offer to install it.
+    UpdateKipimo,
+    /// Offer to quit the app that has been busy for long.
+    QuitBusyApp,
 }
 
 impl Action {
@@ -32,11 +33,14 @@ impl Action {
         match self {
             Action::OpenPanel => "panel".into(),
             Action::OpenTools(t) => format!("tools:{}", t.key()),
+            Action::ScanFolder(p) => format!("scan:{}", p.display()),
             Action::OpenSettings => "settings".into(),
-            Action::OpenTrash => "trash".into(),
+            Action::EmptyTrash => "trash".into(),
             Action::Reveal(p) => format!("reveal:{}", p.display()),
             Action::OpenUrl(u) => format!("url:{u}"),
-            Action::Custom(c) => format!("custom:{c}"),
+            Action::ReviewLeftovers(id) => format!("leftovers:{id}"),
+            Action::UpdateKipimo => "update".into(),
+            Action::QuitBusyApp => "quit-busy".into(),
         }
     }
 
@@ -46,25 +50,16 @@ impl Action {
             "panel" => Action::OpenPanel,
             "tools" => Action::OpenTools(Tab::from_key(rest)?),
             "settings" => Action::OpenSettings,
-            "trash" => Action::OpenTrash,
+            "trash" => Action::EmptyTrash,
+            "scan" if !rest.is_empty() => Action::ScanFolder(PathBuf::from(rest)),
             "reveal" if !rest.is_empty() => Action::Reveal(PathBuf::from(rest)),
             "url" if !rest.is_empty() => Action::OpenUrl(rest.to_string()),
-            "custom" if !rest.is_empty() => Action::Custom(rest.to_string()),
+            "leftovers" if !rest.is_empty() => Action::ReviewLeftovers(rest.to_string()),
+            "update" => Action::UpdateKipimo,
+            "quit-busy" => Action::QuitBusyApp,
             _ => return None,
         })
     }
-}
-
-type Handler = Box<dyn Fn(&str)>;
-
-thread_local! {
-    static CUSTOM: RefCell<Vec<(String, Handler)>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Handle `Action::Custom("name…")`. The handler gets the text after `name:` (or "").
-#[allow(dead_code)] // Extension point for the integration step.
-pub fn register_custom(name: &str, handler: impl Fn(&str) + 'static) {
-    CUSTOM.with(|c| c.borrow_mut().push((name.to_string(), Box::new(handler))));
 }
 
 /// Perform an action (main thread).
@@ -76,13 +71,21 @@ pub fn run(a: Action) {
             crate::panel::close();
             crate::tools_window::show(t);
         }
+        Action::ScanFolder(p) => {
+            crate::panel::close();
+            let folder = p.to_string_lossy();
+            let folder = folder.trim_start_matches('/');
+            crate::tools_window::show_path(&format!("{}/{folder}", Tab::Space.key()));
+        }
         Action::OpenSettings => {
             crate::panel::close();
             crate::settings_window::show();
         }
-        Action::OpenTrash => {
+        Action::EmptyTrash => {
             crate::panel::close();
-            open_path(&kipimo_sys::disk::trash_dir());
+            crate::empty_trash::ask(|| {
+                crate::background::feed_trash(crate::background::trash_bytes())
+            });
         }
         Action::Reveal(p) => {
             crate::panel::close();
@@ -95,25 +98,13 @@ pub fn run(a: Action) {
                 NSWorkspace::sharedWorkspace().openURL(&url);
             }
         }
-        Action::Custom(c) => {
-            let (name, arg) = c.split_once(':').unwrap_or((&c, ""));
-            let handled = CUSTOM.with(|h| {
-                let h = h.borrow();
-                h.iter()
-                    .find(|(n, _)| n == name)
-                    .map(|(_, f)| f(arg))
-                    .is_some()
-            });
-            if !handled {
-                util::log(format!("no handler for custom action {name}"));
-            }
+        Action::ReviewLeftovers(id) => crate::review_window::show(&id),
+        Action::UpdateKipimo => crate::update_ui::notification_clicked(),
+        Action::QuitBusyApp => {
+            crate::panel::close();
+            crate::busy::ask_to_quit();
         }
     }
-}
-
-fn open_path(p: &std::path::Path) {
-    let url = NSURL::fileURLWithPath(&ns(&p.to_string_lossy()));
-    NSWorkspace::sharedWorkspace().openURL(&url);
 }
 
 #[cfg(test)]
@@ -126,11 +117,14 @@ mod tests {
             Action::OpenPanel,
             Action::OpenTools(Tab::Clean),
             Action::OpenTools(Tab::Updates),
+            Action::ScanFolder(PathBuf::from("/Volumes/My Drive")),
             Action::OpenSettings,
-            Action::OpenTrash,
+            Action::EmptyTrash,
             Action::Reveal(PathBuf::from("/Users/x/Library/Caches/com.zoom.us")),
             Action::OpenUrl("https://example.com/a:b".into()),
-            Action::Custom("leftovers:com.zoom.us".into()),
+            Action::ReviewLeftovers("com.zoom.us".into()),
+            Action::UpdateKipimo,
+            Action::QuitBusyApp,
         ];
         for a in all {
             assert_eq!(Action::parse(&a.key()), Some(a.clone()), "{a:?}");

@@ -12,6 +12,7 @@ description = "Kipimo's AppKit interface: the panel, the tools window, Settings 
 dev-urls = []
 
 [dependencies]
+kipimo-core.workspace = true
 kipimo-sys.workspace = true
 kipimo-clean.workspace = true
 kipimo-space.workspace = true

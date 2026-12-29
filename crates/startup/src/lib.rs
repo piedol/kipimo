@@ -36,11 +36,13 @@
 //!   - user LaunchAgent → [`ActionOutcome::Disabled`]: removed from launchd for this session,
 //!     then its plist moved to the Trash (Finder's Put Back works);
 //!   - `/Library/LaunchAgents` and `/Library/LaunchDaemons` → [`ActionOutcome::NeedsAdmin`]
-//!     with the exact Terminal commands (a reversible `disable` set and a `remove` set that
-//!     moves the plist and privileged helper into the user's Trash). Kipimo never escalates;
+//!     with the Terminal commands that move the plist and privileged helper into the user's
+//!     Trash, which [`run_with_password`] runs;
 //!   - login items, background items, system extensions → [`ActionOutcome::OpenSettings`]
 //!     with [`LOGIN_ITEMS_SETTINGS_URL`] and a hint; [`open_settings`] opens it;
 //!   - kernel extensions → skipped with a reason.
+//! - [`switch_items`]`(&[StartupItem], on)` turns agents and daemons off or on again and leaves
+//!   their files alone; daemons share one password prompt.
 //!
 //! ## Repair check
 //!
@@ -58,7 +60,7 @@
 //!   hash, read without validation), so a caller can tell one build from the next (Kipimo's
 //!   Ignore keys on them).
 //!
-//! ## Replacing a broken app (Download and Replace)
+//! ## Replacing an app with its developer's download (updates, Download and Replace)
 //!
 //! Kipimo never re-signs an app: an ad-hoc signature made on this Mac would replace the
 //! developer's, which breaks entitlements, keychain access, notarization trust and the app's
@@ -69,11 +71,11 @@
 //!   administrator. Quick (the signature's claims and the main executable only).
 //! - [`WorkDir::for_app`]: a scratch folder on the app's volume (`NSItemReplacementDirectory`),
 //!   removed with its contents when dropped. Download the archive into it.
-//! - [`replace_from_zip`]`(&app, &zip, &work) -> Result<`[`Replaced`]`, `[`ReplaceError`]`>`:
-//!   refuses archive names that would land outside the work folder (absolute, `..`, or
-//!   through a symlink in the archive), unpacks with `/usr/bin/ditto -x -k`, finds the app with
-//!   the same bundle identifier, validates it like `codesign --verify --deep --strict` and
-//!   requires a Developer ID signature from the old copy's team ([`check_replacement`]). Only
+//! - [`replace_from_download`]`(&app, &file, &work, &accept) -> Result<`[`Replaced`]`, `[`ReplaceError`]`>`:
+//!   takes a zip archive (names that would land outside the work folder are refused) or a disk
+//!   image, finds the app with the same bundle identifier, validates it like `codesign --verify --deep --strict` and
+//!   requires a Developer ID signature from the old copy's team ([`check_replacement`]);
+//!   `accept` may still refuse it. Only
 //!   then does the old copy go to the Trash (Put Back works) and the new one take its place;
 //!   if that rename fails, the old copy is moved back. Hold the app's Put Back guard around it.
 //!   `ReplaceError::Blocked` means macOS refused to move the old copy (App Management).
@@ -112,8 +114,6 @@
 //!
 //! [`codesign::Checker`] is public for other tools that need a signature check.
 
-use std::path::PathBuf;
-
 mod actions;
 mod btm;
 mod cf;
@@ -126,15 +126,15 @@ mod model;
 mod owner;
 mod repair;
 mod replace;
+mod switch;
 mod sysext;
 #[cfg(test)]
 mod testutil;
-mod trash;
 
 pub use actions::{
-    ActionOutcome, ActionResult, AdminCommand, AdminError, LOGIN_ITEMS_SETTINGS_URL, disable_items,
-    open_settings, remove_leftover_entries, run_with_password, stop_user_job, unload_user_agent,
-    user_job_of_pid,
+    ActionOutcome, ActionResult, AdminError, LOGIN_ITEMS_SETTINGS_URL, disable_items,
+    open_settings, remove_leftover_entries, run_with_password, start_user_job, stop_user_job,
+    unload_user_agent, user_job_of_pid, user_job_plist,
 };
 pub use inventory::{Roots, ScanOptions, scan};
 pub use isolated::{WORKER_ARG, repair_check_isolated, scan_isolated, worker_main};
@@ -143,28 +143,7 @@ pub use repair::{
     AppCheck, RepairEvent, RepairOptions, RepairReport, find_apps, repair_check, signer_summary,
 };
 pub use replace::{
-    InstalledCopy, ReplaceError, Replaced, WorkDir, check_replacement, replace_from_zip,
+    InstalledCopy, ReplaceError, Replaced, WorkDir, check_replacement, replace_from_download,
     replaceable,
 };
-
-/// Development builds only: `KIPIMO_FAKE_HOME` / `KIPIMO_FAKE_ROOT` stand in for the home
-/// folder and `/`, so the app can be exercised on a synthetic Mac (a throwaway disk image).
-/// Release builds ignore them.
-pub fn fake_home() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_HOME")
-}
-
-/// See [`fake_home`].
-pub fn fake_root() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_ROOT")
-}
-
-fn dev_var(name: &str) -> Option<PathBuf> {
-    if cfg!(debug_assertions) {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    } else {
-        None
-    }
-}
+pub use switch::{Switch, switch_commands, switch_items, switchable};

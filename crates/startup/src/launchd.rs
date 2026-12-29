@@ -27,6 +27,8 @@ pub(crate) struct JobPlist {
     pub associated_bundle_ids: Vec<String>,
     /// `BundleProgram`: a program path relative to the app bundle that registered the job.
     pub bundle_program: Option<String>,
+    /// A well-formed plist with nothing in it.
+    pub empty: bool,
     /// Why the plist is unusable (unparseable, not a dictionary, no Label, no program).
     pub problem: Option<String>,
 }
@@ -107,6 +109,7 @@ fn parse_job_into(job: &mut JobPlist, bytes: &[u8]) {
         job.problem = Some("plist is not a dictionary".into());
         return;
     };
+    job.empty = dict.is_empty();
     job.label = dict
         .get("Label")
         .and_then(Value::as_string)
@@ -238,31 +241,19 @@ pub(crate) fn script_target(program: &Path, arguments: &[String]) -> Option<Path
     None
 }
 
-/// The outermost `.app` bundle containing `path`, if any
-/// (`/Applications/zoom.us.app/Contents/Library/LaunchAgents/ZoomUpdater.app/...` →
-/// `/Applications/zoom.us.app`).
-pub(crate) fn enclosing_app(path: &Path) -> Option<PathBuf> {
-    let mut found = None;
-    let mut current = PathBuf::new();
-    for part in path.components() {
-        current.push(part);
-        if current
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
-        {
-            found = Some(current.clone());
-            break;
-        }
-    }
-    found
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn an_empty_definition_is_told_from_a_broken_one() {
+        let path = Path::new("/x/com.google.keystone.agent.plist");
+        assert!(parse_job(path, b"<plist version=\"1.0\"><dict/></plist>").empty);
+        assert!(!parse_job(path, b"not a plist").empty);
     }
 
     #[test]
@@ -349,17 +340,6 @@ mod tests {
             ),
             Some(p("/Users/me/run.js"))
         );
-    }
-
-    #[test]
-    fn outermost_app() {
-        assert_eq!(
-            enclosing_app(&p(
-                "/Applications/zoom.us.app/Contents/Library/LaunchAgents/ZoomUpdater.app/Contents/MacOS/ZoomUpdater"
-            )),
-            Some(p("/Applications/zoom.us.app"))
-        );
-        assert_eq!(enclosing_app(&p("/Library/PrivilegedHelperTools/x")), None);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use kipimo_clean::{AppIndex, AppTarget, Env, ItemResult, Leftover, LeftoverReport};
+use kipimo_clean::{AppIndex, AppTarget, ItemResult, Leftover, LeftoverReport};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{MainThreadOnly, define_class, msg_send};
@@ -21,7 +21,7 @@ use crate::i18n::{tr, trf, trn};
 use crate::i18n_text::fill;
 use crate::insights;
 use crate::page::{self, Priority};
-use crate::review::Review;
+use crate::review::{Ask, Review};
 use crate::ui::{self, rect};
 use crate::util::{self, ns};
 
@@ -67,7 +67,7 @@ pub fn is_open() -> bool {
     STATE.with(|s| s.borrow().is_some())
 }
 
-/// From the alert or the recommendation (`Action::Custom("leftovers:<bundle id>")`):
+/// From the alert or the recommendation (`Action::ReviewLeftovers`):
 /// open the review in the tools process.
 pub fn show(bundle_id: &str) {
     match insights::leftovers(bundle_id) {
@@ -107,7 +107,7 @@ pub fn in_trash(bundle: &std::path::Path) -> bool {
     if real.extension().is_none_or(|e| e != "app") {
         return false;
     }
-    let home_trash = std::fs::canonicalize(kipimo_sys::disk::trash_dir());
+    let home_trash = std::fs::canonicalize(kipimo_core::empty::home_folder());
     if home_trash.is_ok_and(|t| real.starts_with(t) && real != std::path::Path::new("/")) {
         return true;
     }
@@ -164,7 +164,7 @@ fn open_window(source: Source) {
             .map(|s| s.window.clone())
     }) {
         crate::tools_window::activate();
-        w.makeKeyAndOrderFront(None);
+        ui::show_window(&w);
         return;
     }
     close();
@@ -182,13 +182,12 @@ fn open_window(source: Source) {
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&ns(&trf("Leftovers from {app}", &[("app", &name)])));
     window.setContentMinSize(NSSize::new(560.0, 420.0));
-    // The app is in the Trash: nothing to stop.
-    let review = Review::new(
-        mtm,
-        rect(0.0, 0.0, w, h),
-        |picked| page::post(remove, picked),
-        |_| {},
-    );
+    let review = Review::new(mtm, rect(0.0, 0.0, w, h), |ask| {
+        // The app is in the Trash: nothing to stop or reset.
+        if let Ask::Move(picked) = ask {
+            page::post(remove, picked)
+        }
+    });
     review.loading(None, &name);
     window.setContentView(Some(&review.view));
     let this = Delegate::alloc(mtm).set_ivars(());
@@ -206,7 +205,7 @@ fn open_window(source: Source) {
         })
     });
     crate::tools_window::activate();
-    window.makeKeyAndOrderFront(None);
+    ui::show_window(&window);
     let job = source.clone();
     page::spawn(
         Priority::User,
@@ -216,7 +215,7 @@ fn open_window(source: Source) {
 }
 
 fn find(source: &Source, cancel: &AtomicBool) -> Result<LeftoverReport, String> {
-    let env = Env::current_user().map_err(|e| crate::engine_text::text(&e.to_string()))?;
+    let env = crate::pages::env()?;
     match source {
         Source::Bundle(b) => kipimo_clean::find_leftovers_for_bundle(&env, b, cancel)
             .ok_or_else(|| tr("That app has no bundle identifier.")),
@@ -307,7 +306,7 @@ fn remove(picked: Vec<Leftover>) {
         Priority::User,
         move || {
             let _moving = crate::trash_guard::moving();
-            let env = Env::current_user().map_err(|e| crate::engine_text::text(&e.to_string()))?;
+            let env = crate::pages::env()?;
             crate::review::unload_agents(&picked);
             Ok::<_, String>(kipimo_clean::remove_leftovers(
                 &env,

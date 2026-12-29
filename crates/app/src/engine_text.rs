@@ -171,7 +171,9 @@ pub fn text(s: &str) -> String {
             "Turn it off under Extensions, or remove it by moving {name} to the Trash (macOS asks to remove its extension)."
         )
     );
-    known!(s, trf("{path} no longer exists"));
+    known!(s, tr("it no longer exists"));
+    known!(s, tr("it isn't in the Trash"));
+    known!(s, tr("a disk is mounted there"));
     known!(s, trf("can't start worker: {error}"));
     known!(s, trf("can't send job: {error}"));
     known!(s, trf("bad worker output: {error}"));
@@ -202,8 +204,16 @@ pub fn text(s: &str) -> String {
     );
     known!(s, tr("the download doesn't hold this app"));
     known!(s, tr("the download is an empty archive"));
-    known!(s, tr("the download isn't a zip archive"));
+    known!(
+        s,
+        tr("the download is neither a zip archive nor a disk image")
+    );
     known!(s, tr("the download couldn't be unpacked"));
+    known!(s, tr("the download is older than the installed copy"));
+    known!(
+        s,
+        tr("the new version needs a newer macOS than this Mac has")
+    );
     known!(s, tr("the app's path isn't a file URL"));
     known!(s, tr("the download folder has no path"));
     known!(
@@ -354,6 +364,9 @@ pub fn category_title(id: CategoryId) -> String {
         CategoryId::XcodeDeviceSupport => tr("Old device symbols"),
         CategoryId::XcodeSimulators => tr("Unavailable simulators"),
         CategoryId::DeveloperCaches => tr("Developer caches"),
+        CategoryId::ProjectBuilds => tr("Project build folders"),
+        CategoryId::Installers => tr("Old installers"),
+        CategoryId::GoneApps => tr("Leftovers of removed apps"),
         CategoryId::MailDownloads => tr("Mail downloads"),
         CategoryId::IosBackups => tr("Old iPhone and iPad backups"),
         CategoryId::Trash => tr("Trash"),
@@ -377,6 +390,15 @@ pub fn category_summary(id: CategoryId) -> String {
         CategoryId::DeveloperCaches => tr(
             "Package downloads kept by Homebrew, npm, Yarn, pnpm, Cargo, pip, Gradle, CocoaPods and Go.",
         ),
+        CategoryId::ProjectBuilds => {
+            tr("node_modules, target and the like, in projects untouched for a month.")
+        }
+        CategoryId::Installers => {
+            tr("Disk images and packages in Downloads and on the Desktop, over a month old.")
+        }
+        CategoryId::GoneApps => {
+            tr("Settings and data of apps no longer on this Mac, unused for two months.")
+        }
         CategoryId::MailDownloads => tr("Copies of attachments Mail saved when you opened them."),
         CategoryId::IosBackups => tr("Local device backups older than the age limit."),
         CategoryId::Trash => tr("What's already in the Trash."),
@@ -540,6 +562,9 @@ pub fn trash_skip(s: &TrashSkip) -> String {
         TrashSkip::ScanRunning => tr("Wait for the scan to finish"),
         TrashSkip::AppData => tr("An app's own data: remove it with the app in Uninstall"),
         TrashSkip::Running => tr("Something inside it is running: quit it first"),
+        TrashSkip::Changed => tr("Changed since the scan"),
+        TrashSkip::OnlyCopy => tr("The only copy left"),
+        TrashSkip::Cancelled => tr("Cancelled"),
     }
 }
 
@@ -616,8 +641,8 @@ mod tests {
         );
         // Nested engine sentences are translated (here: kept in English) too.
         assert_eq!(
-            text("couldn't move the plist to the Trash: /x/a.plist no longer exists"),
-            "couldn't move the plist to the Trash: /x/a.plist no longer exists"
+            text("couldn't move the plist to the Trash: it no longer exists"),
+            "couldn't move the plist to the Trash: it no longer exists"
         );
         assert_eq!(text("Something macOS said."), "Something macOS said.");
     }
@@ -738,6 +763,9 @@ mod tests {
             TrashSkip::ScanRunning,
             TrashSkip::AppData,
             TrashSkip::Running,
+            TrashSkip::Changed,
+            TrashSkip::OnlyCopy,
+            TrashSkip::Cancelled,
         ] {
             assert_eq!(trash_skip(&s), s.message());
         }

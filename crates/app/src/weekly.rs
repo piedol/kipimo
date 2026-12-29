@@ -2,11 +2,8 @@
 //! Sunday 10:00). The background check calls [`check`] about once a minute; a
 //! summary missed while the Mac slept goes out at the next check.
 //!
-//! Content comes from line providers. Built in: the Trash and free space. The
-//! integration step adds "A cleanup would free 12 GB" and "4 app updates are
-//! waiting" with [`add_line`]. Providers run on a background queue.
-
-use std::sync::Mutex;
+//! It says what a cleanup would free, which app updates are waiting, and how full the Trash
+//! and the startup disk are.
 
 use crate::actions::Action;
 use crate::i18n::{tr, trf, trn};
@@ -48,18 +45,8 @@ pub fn due(now: i64, last: Option<i64>, weekday: u8, minute: u16, offset: i64) -
     last < last_slot(now, weekday, minute, offset)
 }
 
-type Line = Box<dyn Fn() -> Option<String> + Send>;
-
-static LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
-
-/// Add a line provider. Runs on a background queue when a summary goes out;
-/// return `None` to say nothing.
-#[allow(dead_code)] // Extension point for the integration step.
-pub fn add_line(f: impl Fn() -> Option<String> + Send + 'static) {
-    LINES.lock().unwrap().push(Box::new(f));
-}
-
-fn builtin_lines() -> Vec<String> {
+/// Reads the disk: call it off the main thread.
+fn space_lines() -> Vec<String> {
     let mut v = Vec::new();
     if let Ok(t) = kipimo_sys::disk::trash_size()
         && t.bytes >= 100_000_000
@@ -78,17 +65,10 @@ fn builtin_lines() -> Vec<String> {
     v
 }
 
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
 /// Called from the background check (main thread).
 pub fn check() {
     let s = settings::get();
-    let t = now();
+    let t = util::unix_now();
     if s.weekly_last.is_none() {
         settings::update(|s| s.weekly_last = Some(t));
         return;
@@ -115,8 +95,7 @@ pub fn send() {
         let insights = summary_lines(&s);
         util::background(move || {
             let mut lines = insights;
-            lines.extend(LINES.lock().unwrap().iter().filter_map(|f| f()));
-            lines.extend(builtin_lines());
+            lines.extend(space_lines());
             let body = if lines.is_empty() {
                 tr("Nothing needs doing this week.")
             } else {

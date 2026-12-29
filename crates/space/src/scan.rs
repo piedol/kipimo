@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::ffi::{self, BulkReader, Dir, Kind, SF_DATALESS, UF_DATAVAULT, Volume};
 use crate::model::{ScanOptions, ScanProgress, SkipReason};
 use crate::tree::{ChildDir, FolderRead, Tree};
+use kipimo_core::files::{self, BulkReader, Dir, Kind, SF_DATALESS, UF_DATAVAULT, Volume};
 
 /// Safety net against pathological nesting (the scanner never follows symbolic links, so a
 /// loop cannot form, but a hostile tree could still be absurdly deep).
@@ -117,12 +117,12 @@ impl Scratch {
 }
 
 fn reason_for(err: &io::Error, partial: bool) -> SkipReason {
-    if ffi::is_privacy_denial(err) {
+    if files::is_privacy_denial(err) {
         // Refined by `Ctx::privacy_reason` where the path is known.
         SkipReason::NeedsFullDiskAccess
     } else if err.raw_os_error() == Some(libc::EACCES) && !partial {
         SkipReason::PermissionDenied
-    } else if ffi::is_dataless_error(err) {
+    } else if files::is_dataless_error(err) {
         SkipReason::NotDownloaded
     } else {
         SkipReason::Error {
@@ -245,7 +245,7 @@ impl Ctx<'_> {
         let (has_access, home) = self.privacy.get_or_init(|| {
             (
                 crate::has_full_disk_access(),
-                ffi::home_dir().and_then(|h| ffi::real_path(&h).ok()),
+                kipimo_core::home_dir().and_then(|h| files::real_path(&h).ok()),
             )
         });
         classify_denial(*has_access, job.data_vault, path, home.as_deref())
@@ -433,7 +433,7 @@ impl Ctx<'_> {
     }
 
     fn worker(&self) {
-        ffi::disable_dataless_materialization();
+        files::disable_dataless_materialization();
         let mut reader = BulkReader::new();
         let mut scratch = Scratch::default();
         while let Some(job) = self.next_job() {
@@ -503,7 +503,7 @@ pub(crate) fn run(
     let started = Instant::now();
     let root = read_tree(tree).root_path().to_path_buf();
     let threads = thread_count(options);
-    let root_dev = ffi::dev_ino(&root).map(|(dev, _)| dev);
+    let root_dev = files::dev_ino(&root).map(|(dev, _)| dev);
     let ctx = Ctx {
         tree,
         options,
@@ -524,8 +524,8 @@ pub(crate) fn run(
             // The startup disk's System and Data volumes report the same `st_dev` (they form
             // one APFS volume group), so one entry covers both.
             allowed: RwLock::new(root_dev.into_iter().collect()),
-            mounts: ffi::mounts_by_path(),
-            firmlinks: ffi::firmlinks_within(&root),
+            mounts: files::mounts_by_path(),
+            firmlinks: files::firmlinks_within(&root),
         },
         privacy: OnceLock::new(),
         hard_links: Mutex::new(HashMap::new()),

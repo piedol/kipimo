@@ -8,7 +8,7 @@
 //! tree depth rather than its size.
 
 use std::collections::{HashSet, VecDeque};
-use std::ffi::{CString, OsStr};
+use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -16,9 +16,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use crate::files::{BulkReader, Dir, Kind};
+
 /// Totals for one measured root.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct SizeTotals {
+pub struct SizeTotals {
     /// Allocated bytes.
     pub bytes: u64,
     /// Regular files and links counted.
@@ -30,7 +32,7 @@ pub(crate) struct SizeTotals {
 }
 
 /// Events streamed while measuring.
-pub(crate) enum WalkEvent {
+pub enum WalkEvent {
     /// Running totals across every root, sent about every 100 ms.
     Tick { bytes: u64, files: u64 },
     /// One root finished (its totals are final).
@@ -38,7 +40,7 @@ pub(crate) enum WalkEvent {
 }
 
 /// The result of [`measure`].
-pub(crate) struct WalkOutcome {
+pub struct WalkOutcome {
     pub totals: Vec<SizeTotals>,
     pub cancelled: bool,
     /// The hard-link table hit its cap, so later hard links may be counted more than once.
@@ -48,12 +50,7 @@ pub(crate) struct WalkOutcome {
 /// At most this many hard-linked inodes are remembered per pass (8 bytes each, about 4 MB).
 const HARDLINK_CAP: usize = 500_000;
 const SHARDS: usize = 16;
-const BULK_BUF: usize = 64 * 1024;
 const TICK: Duration = Duration::from_millis(100);
-const ATTR_CMN_ERROR: u32 = 0x2000_0000;
-const VREG: u32 = 1;
-const VDIR: u32 = 2;
-const VLNK: u32 = 5;
 
 struct Job {
     item: usize,
@@ -132,7 +129,7 @@ impl Shared<'_> {
 }
 
 /// Measures `roots` in parallel. `on_event` runs on the calling thread.
-pub(crate) fn measure(
+pub fn measure(
     roots: &[PathBuf],
     threads: usize,
     cancel: &AtomicBool,
@@ -251,7 +248,7 @@ pub(crate) fn measure(
 }
 
 fn worker(shared: &Shared<'_>, done: &mpsc::Sender<usize>) {
-    let mut buf = vec![0u8; BULK_BUF];
+    let mut reader = BulkReader::new();
     let mut subdirs: Vec<Job> = Vec::new();
     loop {
         let job = {
@@ -277,7 +274,7 @@ fn worker(shared: &Shared<'_>, done: &mpsc::Sender<usize>) {
         };
 
         subdirs.clear();
-        read_dir_into(shared, &job, &mut buf, &mut subdirs);
+        read_dir_into(shared, &job, &mut reader, &mut subdirs);
 
         let item = job.item;
         let state = &shared.items[item];
@@ -304,191 +301,48 @@ fn is_permission(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM))
 }
 
-fn read_dir_into(shared: &Shared<'_>, job: &Job, buf: &mut [u8], subdirs: &mut Vec<Job>) {
-    let Ok(cpath) = CString::new(job.path.as_os_str().as_bytes()) else {
-        return;
-    };
-    // SAFETY: plain open(2) on a NUL-terminated path; the fd is closed below.
-    let fd = unsafe {
-        libc::open(
-            cpath.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if is_permission(&err) {
+fn read_dir_into(shared: &Shared<'_>, job: &Job, reader: &mut BulkReader, subdirs: &mut Vec<Job>) {
+    let unreadable = |e: &std::io::Error| {
+        if is_permission(e) {
             shared.items[job.item]
                 .unreadable
                 .fetch_add(1, Ordering::Relaxed);
         }
-        return;
-    }
-    let fd = Fd(fd);
-    // SAFETY: fstat on an open fd into a zeroed stat buffer.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd.0, &mut st) } != 0 || st.st_dev as u64 != job.dev {
-        // Unreadable, or a mount point: never cross into another volume.
-        return;
-    }
-    if !read_bulk(shared, job, &fd, buf, subdirs) {
-        read_fallback(shared, job, subdirs);
-    }
-}
-
-struct Fd(libc::c_int);
-impl Drop for Fd {
-    fn drop(&mut self) {
-        // SAFETY: we own this descriptor.
-        unsafe { libc::close(self.0) };
-    }
-}
-
-/// Reads one folder with `getattrlistbulk`. Returns false if the file system doesn't support it.
-fn read_bulk(
-    shared: &Shared<'_>,
-    job: &Job,
-    fd: &Fd,
-    buf: &mut [u8],
-    subdirs: &mut Vec<Job>,
-) -> bool {
-    let mut attrs = libc::attrlist {
-        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
-        reserved: 0,
-        commonattr: libc::ATTR_CMN_RETURNED_ATTRS
-            | libc::ATTR_CMN_NAME
-            | ATTR_CMN_ERROR
-            | libc::ATTR_CMN_OBJTYPE
-            | libc::ATTR_CMN_FILEID,
-        volattr: 0,
-        dirattr: 0,
-        fileattr: libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE,
-        forkattr: 0,
     };
-    let mut first = true;
-    loop {
-        if shared.cancel.load(Ordering::Relaxed) {
-            return true;
-        }
-        // SAFETY: the attribute list and buffer are valid for the duration of the call.
-        let count = unsafe {
-            libc::getattrlistbulk(
-                fd.0,
-                (&mut attrs as *mut libc::attrlist).cast(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-                0,
-            )
-        };
-        if count < 0 {
-            let err = std::io::Error::last_os_error();
-            if first && matches!(err.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EINVAL)) {
-                return false;
-            }
-            if is_permission(&err) {
-                shared.items[job.item]
-                    .unreadable
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return true;
-        }
-        if count == 0 {
-            return true;
-        }
-        first = false;
-        let mut offset = 0usize;
-        for _ in 0..count {
-            let Some(entry) = buf.get(offset..) else {
-                break;
-            };
-            let len = read_u32(entry, 0) as usize;
-            if len == 0 || len > entry.len() {
-                break;
-            }
-            parse_entry(shared, job, &entry[..len], subdirs);
-            offset += len;
-        }
-    }
-}
-
-fn read_u32(b: &[u8], at: usize) -> u32 {
-    b.get(at..at + 4)
-        .map(|s| u32::from_ne_bytes([s[0], s[1], s[2], s[3]]))
-        .unwrap_or(0)
-}
-
-fn read_i32(b: &[u8], at: usize) -> i32 {
-    read_u32(b, at) as i32
-}
-
-fn read_u64(b: &[u8], at: usize) -> u64 {
-    b.get(at..at + 8)
-        .map(|s| u64::from_ne_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
-        .unwrap_or(0)
-}
-
-/// Parses one `getattrlistbulk` record. Layout: length, returned attribute set, then the
-/// requested attributes in bit order (`ATTR_CMN_ERROR` comes first when present), common before
-/// file attributes.
-fn parse_entry(shared: &Shared<'_>, job: &Job, e: &[u8], subdirs: &mut Vec<Job>) {
-    let returned_common = read_u32(e, 4);
-    let returned_file = read_u32(e, 4 + 12);
-    let mut at = 4 + std::mem::size_of::<libc::attribute_set_t>();
-    if returned_common & ATTR_CMN_ERROR != 0 {
-        let error = read_u32(e, at);
-        at += 4;
-        if error != 0 {
-            if matches!(error as i32, libc::EACCES | libc::EPERM) {
-                shared.items[job.item]
-                    .unreadable
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            return;
-        }
-    }
-    let mut name: &[u8] = &[];
-    if returned_common & libc::ATTR_CMN_NAME != 0 {
-        let off = read_i32(e, at);
-        let len = read_u32(e, at + 4) as usize;
-        let start = (at as i64 + off as i64) as usize;
-        if let Some(raw) = e.get(start..start + len) {
-            // The length includes the trailing NUL.
-            name = raw.strip_suffix(&[0]).unwrap_or(raw);
-        }
-        at += 8;
-    }
-    let mut objtype = 0;
-    if returned_common & libc::ATTR_CMN_OBJTYPE != 0 {
-        objtype = read_u32(e, at);
-        at += 4;
-    }
-    let mut ino = 0;
-    if returned_common & libc::ATTR_CMN_FILEID != 0 {
-        ino = read_u64(e, at);
-        at += 8;
-    }
-    if name.is_empty() || name == b"." || name == b".." {
+    let dir = match Dir::open(&job.path) {
+        Ok(dir) => dir,
+        Err(e) => return unreadable(&e),
+    };
+    // Unreadable, or a mount point: never cross into another volume.
+    if dir.stat().map(|s| s.dev).ok() != Some(job.dev) {
         return;
     }
-    match objtype {
-        VDIR => subdirs.push(Job {
-            item: job.item,
-            path: job.path.join(OsStr::from_bytes(name)),
-            dev: job.dev,
-        }),
-        VREG | VLNK => {
-            let mut nlink = 1u64;
-            if returned_file & libc::ATTR_FILE_LINKCOUNT != 0 {
-                nlink = read_u32(e, at) as u64;
-                at += 4;
-            }
-            let mut alloc = 0u64;
-            if returned_file & libc::ATTR_FILE_ALLOCSIZE != 0 {
-                alloc = read_u64(e, at);
-            }
-            shared.count_file(job.item, job.dev, ino, nlink, alloc);
+    let mut any = false;
+    let cancelled = || shared.cancel.load(Ordering::Relaxed);
+    let read = reader.read_all(&dir, false, cancelled, |e| {
+        any = true;
+        if e.error != 0 {
+            return unreadable(&std::io::Error::from_raw_os_error(e.error as i32));
         }
-        _ => {}
+        match e.kind {
+            Kind::Dir => subdirs.push(Job {
+                item: job.item,
+                path: job.path.join(OsStr::from_bytes(e.name)),
+                dev: job.dev,
+            }),
+            Kind::File | Kind::Symlink => {
+                shared.count_file(job.item, job.dev, e.file_id, e.link_count.into(), e.alloc)
+            }
+            Kind::Other => {}
+        }
+    });
+    match read {
+        // The file system has no bulk reads.
+        Err(e) if !any && matches!(e.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) => {
+            read_fallback(shared, job, subdirs)
+        }
+        Err(e) => unreadable(&e),
+        Ok(_) => {}
     }
 }
 
@@ -621,56 +475,6 @@ mod tests {
         fs::set_permissions(dir.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(t.files, 1);
         assert_eq!(t.unreadable, 1);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn bulk_attributes_are_used_on_apfs() {
-        let dir = tmp("bulk");
-        fs::write(dir.join("f"), vec![1u8; 4096]).unwrap();
-        fs::create_dir(dir.join("sub")).unwrap();
-        let cancel = AtomicBool::new(false);
-        let shared = Shared {
-            queue: Mutex::new(Queue {
-                jobs: VecDeque::new(),
-                active: 0,
-                finished: false,
-            }),
-            cv: Condvar::new(),
-            items: vec![ItemState {
-                bytes: AtomicU64::new(0),
-                linked: AtomicU64::new(0),
-                files: AtomicU64::new(0),
-                unreadable: AtomicU64::new(0),
-                pending: AtomicUsize::new(0),
-            }],
-            links: (0..SHARDS).map(|_| Mutex::new(HashSet::new())).collect(),
-            link_count: AtomicUsize::new(0),
-            cap_hit: AtomicBool::new(false),
-            bytes: AtomicU64::new(0),
-            files: AtomicU64::new(0),
-            cancel: &cancel,
-        };
-        let path = CString::new(dir.as_os_str().as_bytes()).unwrap();
-        let fd = Fd(unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) });
-        let job = Job {
-            item: 0,
-            path: dir.clone(),
-            dev: fs::metadata(&dir).unwrap().dev(),
-        };
-        let mut buf = vec![0u8; BULK_BUF];
-        let mut subdirs = Vec::new();
-        assert!(
-            read_bulk(&shared, &job, &fd, &mut buf, &mut subdirs),
-            "getattrlistbulk unsupported"
-        );
-        assert_eq!(subdirs.len(), 1);
-        assert_eq!(shared.items[0].files.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            shared.items[0].bytes.load(Ordering::Relaxed),
-            alloc(&dir.join("f"))
-        );
-        drop(fd);
         fs::remove_dir_all(&dir).unwrap();
     }
 

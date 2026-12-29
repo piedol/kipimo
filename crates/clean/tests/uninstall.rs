@@ -301,9 +301,12 @@ fn leftovers_from_another_app_are_not_accepted() {
 
 /// Refuses like macOS's App Management protection does for signed apps.
 struct BlockedByAppManagement;
-impl kipimo_clean::Trasher for BlockedByAppManagement {
-    fn trash(&self, _: &Path) -> Result<Option<std::path::PathBuf>, kipimo_clean::TrashError> {
-        Err(kipimo_clean::TrashError::PermissionDenied(
+impl kipimo_core::trash::Trasher for BlockedByAppManagement {
+    fn trash(
+        &self,
+        _: &Path,
+    ) -> Result<Option<std::path::PathBuf>, kipimo_core::trash::TrashError> {
+        Err(kipimo_core::trash::TrashError::PermissionDenied(
             "You don't have permission".into(),
         ))
     }

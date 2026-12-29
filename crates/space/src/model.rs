@@ -263,6 +263,12 @@ pub enum TrashSkip {
     AppData,
     /// A program inside it is running.
     Running,
+    /// Not the file the scan saw any more.
+    Changed,
+    /// Nothing like it would be left.
+    OnlyCopy,
+    /// Stopped before its turn.
+    Cancelled,
 }
 
 impl TrashSkip {
@@ -281,6 +287,9 @@ impl TrashSkip {
             TrashSkip::ScanRunning => "Wait for the scan to finish",
             TrashSkip::AppData => "An app's own data: remove it with the app in Uninstall",
             TrashSkip::Running => "Something inside it is running: quit it first",
+            TrashSkip::Changed => "Changed since the scan",
+            TrashSkip::OnlyCopy => "The only copy left",
+            TrashSkip::Cancelled => "Cancelled",
         }
     }
 }

@@ -20,7 +20,7 @@ use crate::env::Env;
 use crate::plist;
 use crate::trash::{self, Zone};
 use crate::types::{ItemResult, SkipReason};
-use crate::walk;
+use kipimo_core::size;
 
 /// Where a leftover lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -706,7 +706,7 @@ pub(crate) fn find(
     let mut sizes = vec![0u64; paths.len()];
     let mut cancelled = cancel.load(Ordering::Relaxed);
     if measure && !paths.is_empty() {
-        let out = walk::measure(&paths, env.threads, cancel, &mut |_| {});
+        let out = size::measure(&paths, env.threads, cancel, &mut |_| {});
         cancelled |= out.cancelled;
         sizes = out.totals.iter().map(|t| t.bytes).collect();
     }

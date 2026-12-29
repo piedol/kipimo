@@ -10,8 +10,14 @@
 //!
 //! The separate `TMPDIR` gives it its own single-instance lock. The tools pages scan this
 //! Mac read-only, as they do when opened by hand.
+//!
+//! `KIPIMO_SHOT=clean/0,clean/7` draws one page only, after driving it with these demo
+//! commands (see [`crate::pages::demo`]); a bare `clean` just shows it. Alerts are logged
+//! instead of shown, and declined unless their title contains `KIPIMO_ANSWER`.
 
-use objc2_app_kit::{NSBitmapImageFileType, NSWindow};
+use objc2::Message;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSBitmapImageFileType, NSButton, NSView, NSWindow};
 
 use crate::tools_window::Tab;
 use crate::util;
@@ -46,6 +52,30 @@ pub fn draw(window: &NSWindow, name: &str) {
     util::log(format!("shots: drew {name}"));
 }
 
+/// Press the tools window's button with this title, as the user would.
+pub fn click(title: &str) {
+    fn find(view: &NSView, title: &str) -> Option<Retained<NSButton>> {
+        if view.isHidden() {
+            return None;
+        }
+        let button = view.downcast_ref::<NSButton>();
+        if let Some(b) = button.filter(|b| b.title().to_string() == title) {
+            return Some(b.retain());
+        }
+        view.subviews().iter().find_map(|v| find(&v, title))
+    }
+    let mut button = None;
+    crate::tools_window::with_window_for_shots(|w| {
+        button = w.contentView().and_then(|v| find(&v, title));
+    });
+    match button {
+        // SAFETY: the button's own action, with itself as the sender.
+        Some(b) if b.isEnabled() => unsafe { b.performClick(None) },
+        Some(_) => util::log(format!("shots: \u{201c}{title}\u{201d} is off")),
+        None => util::log(format!("shots: no \u{201c}{title}\u{201d}")),
+    }
+}
+
 type Step = (f64, Box<dyn FnOnce() + Send>);
 
 /// Run each step after its delay, one after another.
@@ -60,8 +90,20 @@ fn run_steps(mut steps: Vec<Step>) {
     });
 }
 
+/// The demo commands of a run that draws one page.
+fn one_page() -> Option<Vec<String>> {
+    let demos = std::env::var("KIPIMO_SHOT").ok()?;
+    Some(demos.split(',').map(str::to_owned).collect())
+}
+
 /// The menu-bar process: the panel and Settings, then the tools pages in the tools process.
 pub fn run() {
+    if one_page().is_some() {
+        return run_steps(vec![
+            (0.5, Box::new(|| crate::tools_process::send("shots"))),
+            (60.0, Box::new(|| std::process::exit(0))),
+        ]);
+    }
     let mut steps: Vec<Step> = vec![
         (0.5, Box::new(crate::panel::open)),
         (
@@ -75,10 +117,7 @@ pub fn run() {
         .into_iter()
         .enumerate()
     {
-        steps.push((
-            0.4,
-            Box::new(move || crate::settings_window::select_tab(i as isize)),
-        ));
+        steps.push((0.4, Box::new(move || crate::settings_window::select_tab(i))));
         steps.push((
             0.6,
             Box::new(move || crate::settings_window::with_window_for_shots(|w| draw(w, name))),
@@ -93,20 +132,37 @@ pub fn run() {
     steps.push((0.1, Box::new(crate::update_ui::close)));
     steps.push((0.2, Box::new(|| crate::tools_process::send("shots"))));
     // The tools process quits when its pages are drawn; this one follows.
-    steps.push((40.0, Box::new(|| std::process::exit(0))));
+    steps.push((90.0, Box::new(|| std::process::exit(0))));
     run_steps(steps);
 }
 
 /// The tools process: each page, given time to scan, then quit both processes.
 pub fn run_tools() {
     let mut steps: Vec<Step> = Vec::new();
+    let one = one_page();
+    let page = one.as_ref().and_then(|d| d[0].split('/').next());
     for tab in Tab::ALL {
+        if page.is_some_and(|p| p != tab.key()) {
+            continue;
+        }
         steps.push((
             0.3,
             Box::new(move || crate::tools_window::show_path(tab.key())),
         ));
+        let demos = one.iter().flatten().filter(|d| d.contains('/'));
+        for (i, demo) in demos.enumerate() {
+            let demo = demo.clone();
+            let wait = if i == 0 { 15.0 } else { 5.0 };
+            steps.push((wait, Box::new(move || crate::pages::demo(&demo))));
+        }
+        // Clean up also walks the home folder for projects.
+        let scan = if matches!(tab, Tab::Smart | Tab::Clean) {
+            14.0
+        } else {
+            6.0
+        };
         steps.push((
-            6.0,
+            if one.is_some() { 2.0 } else { scan },
             Box::new(move || {
                 crate::tools_window::with_window_for_shots(|w| {
                     draw(w, &format!("tools-{}", tab.key()))

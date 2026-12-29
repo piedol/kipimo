@@ -7,7 +7,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+kipimo-core.workspace = true
 libc.workspace = true
+plist.workspace = true
 serde.workspace = true
 objc2.workspace = true
 objc2-foundation.workspace = true

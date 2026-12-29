@@ -299,13 +299,23 @@ where
     report
 }
 
+/// The developer in a certificate's name: "Developer ID Application: Signal Messenger, LLC
+/// (U68MSDN6DR)" is "Signal Messenger, LLC".
+fn developer(signer: &str) -> &str {
+    let name = signer.split_once(": ").map_or(signer, |(_, name)| name);
+    match name.rsplit_once(" (") {
+        Some((name, team)) if team.len() == 11 && team.ends_with(')') => name,
+        _ => name,
+    }
+}
+
 /// A short human summary of who signed an app, for the report table.
 pub fn signer_summary(sig: &Signature) -> String {
     match (sig.kind, sig.signer.as_deref(), sig.team_id.as_deref()) {
         (SignerKind::Apple, _, _) => "Apple".into(),
         (SignerKind::AppStore, _, Some(team)) => format!("Mac App Store ({team})"),
         (SignerKind::AppStore, _, None) => "Mac App Store".into(),
-        (_, Some(signer), _) => signer.to_string(),
+        (_, Some(signer), _) => developer(signer).to_string(),
         (SignerKind::AdHoc, None, _) => "ad-hoc".into(),
         (SignerKind::Unsigned, None, _) => "unsigned".into(),
         (_, None, Some(team)) => team.to_string(),
@@ -317,6 +327,16 @@ pub fn signer_summary(sig: &Signature) -> String {
 mod tests {
     use super::*;
     use crate::testutil::{TempDir, adhoc_app};
+
+    #[test]
+    fn developers_by_name() {
+        let signal = "Developer ID Application: Signal Messenger, LLC (U68MSDN6DR)";
+        assert_eq!(developer(signal), "Signal Messenger, LLC");
+        assert_eq!(
+            developer("My Own Certificate (test)"),
+            "My Own Certificate (test)"
+        );
+    }
 
     #[test]
     fn finds_apps_one_level_deep() {

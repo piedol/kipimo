@@ -19,6 +19,10 @@ pub struct InstalledApp {
     /// `LSMinimumSystemVersion` of the installed copy.
     pub minimum_system_version: Option<String>,
     pub source: UpdateSource,
+    /// It installs new versions without being asked, so an update waiting now will go away by
+    /// itself.
+    #[serde(default)]
+    pub updates_itself: bool,
 }
 
 impl InstalledApp {
@@ -230,13 +234,6 @@ impl UpdateReport {
             }
         }
         c
-    }
-
-    /// The apps with an update this Mac can install.
-    pub fn updates(&self) -> impl Iterator<Item = &AppUpdate> {
-        self.apps
-            .iter()
-            .filter(|a| a.status == Status::UpdateAvailable)
     }
 }
 

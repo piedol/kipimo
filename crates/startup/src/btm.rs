@@ -2,12 +2,13 @@
 //! Login Items & Extensions ("Open at Login" and "Allow in the Background").
 //!
 //! Source, most native first:
-//! 1. The on-disk database `/private/var/db/com.apple.backgroundtaskmanagement/
-//!    BackgroundItems-v<N>.btm`. Its file mode says anyone may read it, but macOS's privacy
-//!    protection lets only apps with Full Disk Access into the folder (no root needed). It is an
-//!    `NSKeyedArchiver` archive of private classes (`Storage`, `ItemRecord`), so it is decoded
-//!    here by walking the archive's object table by key name. That keeps working across the
-//!    format's version bumps as long as the field names stay.
+//! 1. The on-disk database in `/private/var/db/com.apple.backgroundtaskmanagement`: one
+//!    `BackgroundItems-v<N>.btm`, or since macOS 27 one file per user. Their file mode says
+//!    anyone may read them, but macOS's privacy protection lets only apps with Full Disk Access
+//!    into the folder (no root needed). They are `NSKeyedArchiver` archives of private classes
+//!    (`Storage`, `BTMUserStore`, `ItemRecord`), so they are decoded here by walking the
+//!    archive's object table by key name. That keeps working across the format's version bumps
+//!    as long as the field names stay.
 //! 2. When the user asks for it: `/usr/bin/sfltool dumpbtm` (a macOS built-in, the only other
 //!    way to read these records; Apple ships no public API to enumerate other apps' login
 //!    items). It asks for an administrator password each time. Its text output is parsed line
@@ -190,23 +191,69 @@ impl Database {
     }
 }
 
-/// The newest `BackgroundItems-v<N>.btm` in `dir`. An error when the folder can't be listed
-/// (without Full Disk Access, `PermissionDenied`); `None` when it has no database.
-pub(crate) fn database_path(dir: &Path) -> std::io::Result<Option<PathBuf>> {
-    let entries = std::fs::read_dir(dir)?;
-    Ok(entries
+/// The files of the newest database version in `dir`: a single `BackgroundItems-v<N>.btm` up to
+/// macOS 26, and since macOS 27 (v18) one `BackgroundItems-v<N>-<user UUID>.btm` per user beside
+/// an index without records. An error when the folder can't be listed (without Full Disk
+/// Access, `PermissionDenied`); empty when it has no database.
+fn database_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut files: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)?
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().into_string().ok()?;
-            let version: u32 = name
+            let stem = name
                 .strip_prefix("BackgroundItems-v")?
-                .strip_suffix(".btm")?
-                .parse()
-                .ok()?;
-            Some((version, e.path()))
+                .strip_suffix(".btm")?;
+            let version = stem.split_once('-').map_or(stem, |(version, _)| version);
+            Some((version.parse().ok()?, e.path()))
         })
-        .max_by_key(|(v, _)| *v)
-        .map(|(_, p)| p))
+        .collect();
+    let newest = files.iter().map(|(v, _)| *v).max();
+    files.retain(|(v, _)| Some(*v) == newest);
+    let mut paths: Vec<PathBuf> = files.into_iter().map(|(_, p)| p).collect();
+    paths.sort();
+    Ok(paths)
+}
+
+/// Why the database couldn't be used.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct LoadError {
+    /// macOS refused (no Full Disk Access).
+    pub no_access: bool,
+    pub reason: String,
+}
+
+/// Reads the newest database in `dir`: every user's records, and why any file was skipped.
+/// Another account's bad file doesn't cost the rest; an error when none gave records, or when
+/// `user`'s are missing and a file was skipped.
+pub(crate) fn load(dir: &Path, user: Option<&str>) -> Result<(Database, Vec<String>), LoadError> {
+    let unreadable = |what: &Path, e: std::io::Error| LoadError {
+        no_access: e.kind() == std::io::ErrorKind::PermissionDenied,
+        reason: format!("can't read {}: {e}", what.display()),
+    };
+    let unusable = |reason: String| LoadError {
+        no_access: false,
+        reason,
+    };
+    let mut db = Database::default();
+    let mut skipped = Vec::new();
+    for path in database_files(dir).map_err(|e| unreadable(dir, e))? {
+        let users = std::fs::read(&path)
+            .map_err(|e| unreadable(&path, e))
+            .and_then(|bytes| {
+                parse_archive(&bytes).map_err(|e| unusable(format!("{}: {e}", path.display())))
+            });
+        match users {
+            Ok(users) => db.users.extend(users),
+            Err(e) => skipped.push(e),
+        }
+    }
+    let users_missing = !skipped.is_empty() && user.is_some_and(|u| db.user(u).is_none());
+    if db.users.is_empty() || users_missing {
+        return Err(skipped.into_iter().next().unwrap_or_else(|| {
+            unusable(format!("no BackgroundItems records in {}", dir.display()))
+        }));
+    }
+    Ok((db, skipped.into_iter().map(|e| e.reason).collect()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -344,8 +391,9 @@ impl<'a> Archive<'a> {
     }
 }
 
-/// Decodes a `BackgroundItems-v<N>.btm` keyed archive.
-pub(crate) fn parse_database(bytes: &[u8]) -> Result<Database, String> {
+/// Decodes one keyed archive of the database: every user's records (up to v16), one user's
+/// (v18), or none (v18's index).
+fn parse_archive(bytes: &[u8]) -> Result<Vec<UserRecords>, String> {
     let value =
         Value::from_reader(Cursor::new(bytes)).map_err(|e| format!("not a property list: {e}"))?;
     let top = value.as_dictionary().ok_or("not a dictionary")?;
@@ -361,21 +409,8 @@ pub(crate) fn parse_database(bytes: &[u8]) -> Result<Database, String> {
         .get("$top")
         .and_then(Value::as_dictionary)
         .ok_or("archive has no $top")?;
-    // The root is stored under "store" today; accept any root object that has the field.
-    let store = roots
-        .get("store")
-        .into_iter()
-        .chain(roots.values())
-        .filter_map(|v| archive.object(v))
-        .find(|o| o.contains_key("itemsByUserIdentifier"))
-        .ok_or("archive has no itemsByUserIdentifier")?;
-
-    let mut users = Vec::new();
-    for (key, items) in archive.dict(store.get("itemsByUserIdentifier").expect("checked above")) {
-        let Some(user_uuid) = archive.string(key) else {
-            continue;
-        };
-        let records = archive
+    let records = |items| {
+        archive
             .array(items)
             .into_iter()
             .filter_map(|v| v.as_dictionary())
@@ -385,13 +420,33 @@ pub(crate) fn parse_database(bytes: &[u8]) -> Result<Database, String> {
                     .is_none_or(|c| c.contains("ItemRecord"))
             })
             .filter_map(|o| archive.record(o))
-            .collect();
-        users.push(UserRecords { user_uuid, records });
+            .collect()
+    };
+    // The roots are "store" (v16) and "userStore" (v18) today; go by their fields instead.
+    for store in roots.values().filter_map(|v| archive.object(v)) {
+        if let Some(by_user) = store.get("itemsByUserIdentifier") {
+            return Ok(archive
+                .dict(by_user)
+                .into_iter()
+                .filter_map(|(key, items)| {
+                    Some(UserRecords {
+                        user_uuid: archive.string(key)?,
+                        records: records(items),
+                    })
+                })
+                .collect());
+        }
+        if let (Some(user), Some(items)) = (store.get("userIdentifier"), store.get("records")) {
+            return Ok(vec![UserRecords {
+                user_uuid: archive.string(user).ok_or("archive names no user")?,
+                records: records(items),
+            }]);
+        }
     }
-    if users.is_empty() {
-        return Err("archive holds no user records".into());
+    if roots.contains_key("infoByUserIdentifier") {
+        return Ok(Vec::new());
     }
-    Ok(Database { users })
+    Err("archive has no records Kipimo knows".into())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -664,6 +719,9 @@ mod tests {
     }
 
     const DB_FIXTURE: &[u8] = include_bytes!("../tests/fixtures/btm-v16-synthetic.btm");
+    const V18_INDEX: &[u8] = include_bytes!("../tests/fixtures/btm-v18-index.btm");
+    const V18_USER: &[u8] = include_bytes!("../tests/fixtures/btm-v18-user.btm");
+    const V18_SYSTEM: &[u8] = include_bytes!("../tests/fixtures/btm-v18-system.btm");
     const SFL_FIXTURE: &str = include_str!("../tests/fixtures/sfltool-dumpbtm-synthetic.txt");
     const USER: &str = "11111111-2222-3333-4444-555555555555";
     const SYSTEM: &str = "FFFFEEEE-DDDD-CCCC-BBBB-AAAAFFFFFFFE";
@@ -731,7 +789,9 @@ mod tests {
 
     #[test]
     fn parses_keyed_archive_fixture() {
-        let db = parse_database(DB_FIXTURE).unwrap();
+        let db = Database {
+            users: parse_archive(DB_FIXTURE).unwrap(),
+        };
         assert_eq!(db.users.len(), 2);
         assert_eq!(db.user(USER).unwrap().records.len(), 7);
         check_fixture_db(&db);
@@ -750,44 +810,70 @@ mod tests {
 
     #[test]
     fn rejects_other_data() {
-        assert!(parse_database(b"garbage").is_err());
-        assert!(parse_database(br#"<plist version="1.0"><dict/></plist>"#).is_err());
+        assert!(parse_archive(b"garbage").is_err());
+        assert!(parse_archive(br#"<plist version="1.0"><dict/></plist>"#).is_err());
         let not_btm =
             br#"<plist version="1.0"><dict><key>$archiver</key><string>NSKeyedArchiver</string>
 <key>$top</key><dict/><key>$objects</key><array><string>$null</string></array></dict></plist>"#;
-        assert!(
-            parse_database(not_btm)
-                .unwrap_err()
-                .contains("itemsByUserIdentifier")
-        );
+        assert!(parse_archive(not_btm).unwrap_err().contains("no records"));
         assert!(parse_sfltool("").is_err());
         assert!(parse_sfltool("Records for UID 501 : X\n Items:\n").is_err());
     }
 
     #[test]
-    fn newest_database_file() {
+    fn reads_the_newest_version_only() {
         let dir = crate::testutil::TempDir::new("btm-dir");
-        for name in [
-            "BackgroundItems-v4.btm",
-            "BackgroundItems-v16.btm",
-            "BackgroundItems-v9.btm",
-            "other.btm",
+        for (name, bytes) in [
+            ("BackgroundItems-v9.btm", &b"old"[..]),
+            ("BackgroundItems-v16.btm", DB_FIXTURE),
+            ("other.btm", b"x"),
         ] {
-            std::fs::write(dir.path().join(name), b"x").unwrap();
+            std::fs::write(dir.path().join(name), bytes).unwrap();
         }
-        assert_eq!(
-            database_path(dir.path()).unwrap(),
-            Some(dir.path().join("BackgroundItems-v16.btm"))
-        );
-        assert_eq!(
-            database_path(&dir.path().join("missing"))
+        check_fixture_db(&load(dir.path(), Some(USER)).unwrap().0);
+
+        // macOS 27 keeps the old file beside its own, one per user and an index.
+        std::fs::write(dir.path().join("BackgroundItems-v16.btm"), b"old").unwrap();
+        for (name, bytes) in [
+            ("BackgroundItems-v18.btm".into(), V18_INDEX),
+            (format!("BackgroundItems-v18-{USER}.btm"), V18_USER),
+            (format!("BackgroundItems-v18-{SYSTEM}.btm"), V18_SYSTEM),
+        ] {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let (db, skipped) = load(dir.path(), Some(USER)).unwrap();
+        assert_eq!(db.users.len(), 2);
+        assert!(skipped.is_empty());
+        check_fixture_db(&db);
+
+        // Another account's damaged file doesn't cost this user's records.
+        let damaged = dir.path().join("BackgroundItems-v18-OTHER.btm");
+        std::fs::write(damaged, b"garbage").unwrap();
+        let (db, skipped) = load(dir.path(), Some(USER)).unwrap();
+        assert_eq!((db.users.len(), skipped.len()), (2, 1));
+
+        // This user's own does: a list without their items would look complete.
+        let own = dir.path().join(format!("BackgroundItems-v18-{USER}.btm"));
+        std::fs::write(own, b"garbage").unwrap();
+        assert!(load(dir.path(), Some(USER)).is_err());
+    }
+
+    #[test]
+    fn load_errors() {
+        let dir = crate::testutil::TempDir::new("btm-errors");
+        assert!(
+            load(dir.path(), Some(USER))
                 .unwrap_err()
-                .kind(),
-            std::io::ErrorKind::NotFound
+                .reason
+                .contains("no BackgroundItems")
         );
-        let empty = dir.path().join("empty");
-        std::fs::create_dir(&empty).unwrap();
-        assert_eq!(database_path(&empty).unwrap(), None);
+        let missing = load(&dir.path().join("missing"), None).unwrap_err();
+        assert!(!missing.no_access);
+        std::fs::write(dir.path().join("BackgroundItems-v18.btm"), V18_INDEX).unwrap();
+        assert!(
+            load(dir.path(), Some(USER)).is_err(),
+            "an index alone has no records"
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! colour, the alerts and the recommendations.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
@@ -16,7 +17,7 @@ use objc2::sel;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSNotificationCenter, NSTimer};
 
-use kipimo_sys::{BtDevice, PressureWatcher};
+use kipimo_sys::{BtDevice, PressureWatcher, TrashSize};
 
 use crate::actions::Action;
 use crate::attention::{Crossings, Limits, Readings, Watch};
@@ -29,25 +30,25 @@ use crate::{app, format, settings, ui};
 
 const CHECK_SECS: f64 = 60.0;
 
-/// The Trash's size, re-measured only when the folder changes.
+/// The Trash's size, re-measured only when one of its folders (one per drive) changes.
 struct TrashCache {
-    modified: Option<SystemTime>,
-    bytes: Option<u64>,
+    stamp: Vec<(PathBuf, Option<SystemTime>)>,
+    size: Option<TrashSize>,
 }
 
 static TRASH: Mutex<TrashCache> = Mutex::new(TrashCache {
-    modified: None,
-    bytes: None,
+    stamp: Vec::new(),
+    size: None,
 });
 static TRASH_DENIED: AtomicBool = AtomicBool::new(false);
 
 /// Measure the Trash (any thread). Cheap when nothing changed since last time.
 pub fn measure_trash() -> Option<u64> {
-    let modified = kipimo_sys::disk::trash_modified();
+    let stamp = kipimo_sys::disk::trash_stamp();
     {
         let c = TRASH.lock().unwrap();
-        if c.bytes.is_some() && modified.is_some() && c.modified == modified {
-            return c.bytes;
+        if let Some(s) = c.size.filter(|_| c.stamp == stamp) {
+            return Some(s.bytes);
         }
     }
     let r = kipimo_sys::disk::trash_size();
@@ -55,11 +56,11 @@ pub fn measure_trash() -> Option<u64> {
         r == Err(kipimo_sys::TrashError::NoAccess),
         Ordering::Relaxed,
     );
-    let bytes = r.ok().map(|t| t.bytes);
+    let size = r.ok();
     let mut c = TRASH.lock().unwrap();
-    c.modified = modified;
-    c.bytes = bytes;
-    bytes
+    c.stamp = stamp;
+    c.size = size;
+    size.map(|s| s.bytes)
 }
 
 /// macOS refused to let Kipimo read the Trash last time it tried.
@@ -67,9 +68,14 @@ pub fn trash_denied() -> bool {
     TRASH_DENIED.load(Ordering::Relaxed)
 }
 
-/// The last measured Trash size.
+/// The last measured size of the Trash, on every drive together.
 pub fn trash_bytes() -> Option<u64> {
-    TRASH.lock().unwrap().bytes
+    TRASH.lock().unwrap().size.map(|s| s.bytes)
+}
+
+/// The part of it on the startup disk.
+pub fn startup_trash_bytes() -> Option<u64> {
+    TRASH.lock().unwrap().size.map(|s| s.on_startup_disk)
 }
 
 struct Background {
@@ -133,9 +139,10 @@ pub fn start() {
     };
     // Let macOS batch this wake-up with others.
     timer.setTolerance(15.0);
-    let trash = crate::trash_watch::TrashWatcher::start(&kipimo_sys::disk::trash_dir(), |path| {
-        util::main_async(move || app_trashed(path));
-    });
+    let trash =
+        crate::trash_watch::TrashWatcher::start(&kipimo_core::empty::home_folder(), |path| {
+            util::main_async(move || app_trashed(path));
+        });
     BG.with(|b| {
         *b.borrow_mut() = Some(Background {
             _pressure: pressure,
@@ -150,20 +157,32 @@ pub fn start() {
 
 /// The slow check: disk, Trash and Bluetooth, read off the main thread.
 pub fn tick() {
-    util::background(|| {
+    let front = crate::busy::front_app();
+    util::background(move || {
+        crate::busy::check(front.as_deref());
         let free = kipimo_sys::disk::boot_free_bytes();
-        let trash = measure_trash();
         let devices = kipimo_sys::bluetooth::devices();
         util::main_async(move || {
             apply(Readings {
                 boot_free: free,
-                trash_bytes: trash,
+                trash_bytes: None,
                 bluetooth: Some(levels(&devices)),
             });
             crate::weekly::check();
             crate::insights::maybe_refresh();
             crate::insights::revalidate_leftovers();
         });
+    });
+    // Apart from the rest, and one at a time: the Trash of a drive that never answers must not
+    // hold up the other checks or pile up readers.
+    static MEASURING: AtomicBool = AtomicBool::new(false);
+    if MEASURING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    util::background(|| {
+        let trash = measure_trash();
+        MEASURING.store(false, Ordering::Release);
+        util::main_async(move || feed_trash(trash));
     });
 }
 
@@ -174,16 +193,17 @@ fn levels(devices: &[BtDevice]) -> Vec<(String, u8)> {
         .collect()
 }
 
-/// The panel read the disk and Trash; keep the gates in step.
-pub fn feed_disk(free: u64, trash: Option<u64>) {
+/// The panel read the startup disk; keep the gates in step.
+pub fn feed_disk(free: u64) {
     apply(Readings {
         boot_free: Some(free),
-        trash_bytes: trash,
+        trash_bytes: None,
         bluetooth: None,
     });
 }
 
-pub fn feed_disk_trash_only(trash: Option<u64>) {
+/// The panel measured the Trash.
+pub fn feed_trash(trash: Option<u64>) {
     apply(Readings {
         boot_free: None,
         trash_bytes: trash,
@@ -223,9 +243,9 @@ fn alert(c: &Crossings, s: &settings::Settings) {
         notify::post(Alert {
             id: "trash-big".into(),
             title: trf("The Trash is {size}", &[("size", &format::bytes(bytes))]),
-            body: tr("Empty it in Finder to get that space back."),
+            body: tr("Empty it to get that space back."),
             kind: Kind::Trash,
-            action: Some(Action::OpenTrash),
+            action: Some(Action::EmptyTrash),
         });
     }
     if s.alert_bluetooth {
@@ -377,6 +397,6 @@ fn leftovers_found(found: crate::leftover_check::Found, bundle_path: std::path::
             &[("size", &format::bytes(bytes))],
         ),
         kind: Kind::Leftovers,
-        action: Some(Action::Custom(format!("leftovers:{id}"))),
+        action: Some(Action::ReviewLeftovers(id)),
     });
 }

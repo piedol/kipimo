@@ -26,6 +26,8 @@ pub enum SkipReason {
     Essential,
     /// Holds more than a cache (virtualenvs, an IDE's local history).
     KeepsData,
+    /// The user chose never to clean it.
+    Excluded,
     /// Kipimo's own.
     Own,
     /// It's new enough to keep (a recent backup, archive or device symbols).
@@ -49,7 +51,7 @@ pub enum SkipReason {
     NotACandidate,
     /// Already gone.
     Missing,
-    /// Shown for information only (the Trash, which Finder empties).
+    /// Shown for information only (the Trash, which has its own command).
     ReportOnly,
     /// The app itself couldn't be moved, so its leftovers were kept.
     AppNotRemoved,

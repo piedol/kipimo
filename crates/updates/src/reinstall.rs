@@ -2,6 +2,7 @@
 //! download its update feed points at, or its developer's site. Offline; the caller supplies
 //! the update check's answer for the app, if it has one.
 
+use std::cmp::Ordering;
 use std::ffi::c_void;
 use std::path::Path;
 
@@ -11,20 +12,21 @@ use objc2_foundation::{NSNumber, NSString};
 use serde::{Deserialize, Serialize};
 
 use crate::types::{AppUpdate, ElectronFeed, InstalledApp, Status, UpdateSource};
+use crate::version::{compare_lenient, compare_sparkle};
 
 /// How to reinstall an app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Route {
     /// The App Store. `url` is the app's page (`macappstore://`), `None` when it isn't known.
     AppStore { url: Option<String> },
-    /// The developer's own download, from the app's update feed. `zip` is true when the link
-    /// is a zip archive of the app (what Download and Replace can use).
+    /// The developer's own download, from the app's update feed. `archive` is true when the
+    /// link is a zip archive or disk image of the app (what Kipimo can install).
     Download {
         url: String,
         version: Option<String>,
         /// Where the link came from: "Sparkle", "electron-updater", "VS Code updates".
         source: String,
-        zip: bool,
+        archive: bool,
     },
     /// The developer's website.
     Website { url: String },
@@ -33,10 +35,12 @@ pub enum Route {
 }
 
 impl Route {
-    /// The zip archive Download and Replace can use.
-    pub fn zip_url(&self) -> Option<&str> {
+    /// The zip archive or disk image Kipimo can install.
+    pub fn archive_url(&self) -> Option<&str> {
         match self {
-            Route::Download { url, zip: true, .. } => Some(url),
+            Route::Download {
+                url, archive: true, ..
+            } => Some(url),
             _ => None,
         }
     }
@@ -68,7 +72,7 @@ pub fn route(app: &InstalledApp, update: Option<&AppUpdate>, store_id: Option<u6
             .or_else(|| l.release_notes_url.clone());
         if let Some(url) = link.filter(|u| crate::url::http_scheme(u).is_some()) {
             return Route::Download {
-                zip: l.download_url.as_deref() == Some(url.as_str()) && is_zip(&url),
+                archive: l.download_url.as_deref() == Some(url.as_str()) && is_archive(&url),
                 url,
                 version: l.display_version().map(str::to_string),
                 source: app.source.label().to_string(),
@@ -92,10 +96,45 @@ pub fn route(app: &InstalledApp, update: Option<&AppUpdate>, store_id: Option<u6
     }
 }
 
-/// The link's path ends in `.zip`.
-pub fn is_zip(link: &str) -> bool {
+/// The link's path ends in `.zip` or `.dmg`.
+pub fn is_archive(link: &str) -> bool {
     let path = link.split(['?', '#']).next().unwrap_or(link);
-    path.to_ascii_lowercase().ends_with(".zip")
+    let path = path.to_ascii_lowercase();
+    path.ends_with(".zip") || path.ends_with(".dmg")
+}
+
+/// The download Kipimo can install for an app with an update waiting.
+pub fn installable(update: &AppUpdate) -> Option<&str> {
+    let latest = update.latest.as_ref()?;
+    let url = latest.download_url.as_deref()?;
+    let ready = update.status == Status::UpdateAvailable
+        && crate::url::http_scheme(url).is_some()
+        && is_archive(url);
+    ready.then_some(url)
+}
+
+/// Why the app in a download may not take the place of the installed one, if anything: it would
+/// take it back a version, or this macOS can't open it (not every feed says so).
+pub fn unfit(new: &InstalledApp, old: &InstalledApp, macos: &str) -> Option<&'static str> {
+    let needs = new.minimum_system_version.as_deref();
+    if is_older(new, old) {
+        Some("the download is older than the installed copy")
+    } else if needs.is_some_and(|v| compare_lenient(v, macos).is_gt()) {
+        Some("the new version needs a newer macOS than this Mac has")
+    } else {
+        None
+    }
+}
+
+fn is_older(new: &InstalledApp, old: &InstalledApp) -> bool {
+    let compare =
+        |a: &Option<String>, b: &Option<String>, by: fn(&str, &str) -> Ordering| match (a, b) {
+            (Some(a), Some(b)) => by(a, b),
+            _ => Ordering::Equal,
+        };
+    compare(&new.version, &old.version, compare_lenient)
+        .then_with(|| compare(&new.build, &old.build, compare_sparkle))
+        .is_lt()
 }
 
 /// The developer's site from what the app ships: its GitHub repository (electron-updater or
@@ -232,6 +271,7 @@ mod tests {
             version: Some("1.0".into()),
             build: Some("100".into()),
             minimum_system_version: None,
+            updates_itself: false,
             source,
         }
     }
@@ -280,7 +320,7 @@ mod tests {
     }
 
     #[test]
-    fn feed_downloads_and_zips() {
+    fn feed_downloads_and_archives() {
         let a = app(sparkle("https://www.example.com/appcast.xml"));
         let rel = |dl: &str| Release {
             version: Some("2.0".into()),
@@ -295,7 +335,7 @@ mod tests {
         );
         let r = route(&a, Some(&u), None);
         assert_eq!(
-            r.zip_url(),
+            r.archive_url(),
             Some("https://cdn.example.com/Thing-2.0.zip?x=1")
         );
         assert_eq!(
@@ -304,17 +344,17 @@ mod tests {
                 url: "https://cdn.example.com/Thing-2.0.zip?x=1".into(),
                 version: Some("2.0".into()),
                 source: "Sparkle".into(),
-                zip: true
+                archive: true
             }
         );
         let u = update(
             &a,
             Status::UpToDate,
-            Some(rel("https://cdn.example.com/Thing-2.0.dmg")),
+            Some(rel("https://cdn.example.com/Thing-2.0.pkg")),
         );
         let r = route(&a, Some(&u), None);
-        assert_eq!(r.zip_url(), None);
-        assert!(matches!(r, Route::Download { zip: false, .. }));
+        assert_eq!(r.archive_url(), None);
+        assert!(matches!(r, Route::Download { archive: false, .. }));
     }
 
     #[test]
@@ -398,12 +438,37 @@ mod tests {
     }
 
     #[test]
-    fn zip_links() {
-        assert!(is_zip("https://x/Thing.zip"));
-        assert!(is_zip("https://x/Thing.ZIP#frag"));
-        assert!(is_zip("https://x/Thing.zip?sig=1"));
-        assert!(!is_zip("https://x/Thing.dmg"));
-        assert!(!is_zip("https://x/zip?file=Thing.dmg"));
+    fn archive_links() {
+        assert!(is_archive("https://x/Thing.ZIP#frag"));
+        assert!(is_archive("https://x/Thing.dmg?sig=1"));
+        assert!(!is_archive("https://x/zip?file=Thing.dmg"));
+        assert!(!is_archive("https://x/Thing.pkg"));
+    }
+
+    #[test]
+    fn no_download_takes_an_app_back() {
+        let app = |version: &str, build: &str| InstalledApp {
+            version: Some(version.into()),
+            build: Some(build.into()),
+            ..app(UpdateSource::Unknown { updater: None })
+        };
+        let old = app("2.10", "210");
+        assert!(is_older(&app("2.9", "999"), &old));
+        assert!(is_older(&app("2.10", "209"), &old));
+        assert!(!is_older(&app("2.10.0", "210"), &old));
+        assert!(!is_older(&app("3.0", "1"), &old));
+
+        assert!(unfit(&app("2.9", "999"), &old, "15.7").is_some());
+        let mut new = app("3.0", "300");
+        for (needs, fits) in [
+            ("15.7", true),
+            ("14", true),
+            ("15.7.1", false),
+            ("27.0", false),
+        ] {
+            new.minimum_system_version = Some(needs.into());
+            assert_eq!(unfit(&new, &old, "15.7").is_none(), fits, "{needs}");
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSButton,
-    NSProgressIndicator, NSTextField, NSView,
+    NSModalResponse, NSProgressIndicator, NSTextField, NSView,
 };
 use objc2_foundation::NSRect;
 
@@ -76,6 +76,23 @@ pub fn root(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
     let v = ui::flipped(mtm, rect(0.0, 0.0, frame.size.width, frame.size.height));
     widgets::stretch(&v);
     v
+}
+
+/// A button with the first of `titles`, and the width that fits them all.
+fn button_as_wide(
+    mtm: MainThreadMarker,
+    titles: &[String],
+    targets: &mut Targets,
+    f: impl Fn() + 'static,
+) -> (Retained<NSButton>, f64) {
+    let b = widgets::button(mtm, &titles[0], targets, f);
+    let width = |t: &String| {
+        b.setTitle(&ns(t));
+        ui::text_width(&b)
+    };
+    let widest = titles.iter().map(width).fold(0.0, f64::max);
+    b.setTitle(&ns(&titles[0]));
+    (b, widest + 28.0)
 }
 
 pub struct Header {
@@ -147,16 +164,7 @@ impl Header {
         targets: &mut Targets,
         f: impl Fn() + 'static,
     ) -> Retained<NSButton> {
-        let b = widgets::button(mtm, &titles[0], targets, f);
-        let widest = titles
-            .iter()
-            .map(|t| {
-                b.setTitle(&ns(t));
-                ui::text_width(&b)
-            })
-            .fold(0.0, f64::max);
-        b.setTitle(&ns(&titles[0]));
-        let bw = widest + 28.0;
+        let (b, bw) = button_as_wide(mtm, titles, targets, f);
         self.next_x -= bw;
         b.setFrame(rect(self.next_x, 10.0, bw, 30.0));
         widgets::pin_right(&b);
@@ -203,8 +211,20 @@ impl Footer {
         targets: &mut Targets,
         f: impl Fn() + 'static,
     ) -> Retained<NSButton> {
-        let b = widgets::button(mtm, title, targets, f);
-        let bw = (ui::text_width(&b) + 28.0).max(96.0);
+        self.button_for_titles(mtm, root, &[title.to_string()], targets, f)
+    }
+
+    /// Like `button`, for a button whose title changes: wide enough for each of `titles`.
+    pub fn button_for_titles(
+        &mut self,
+        mtm: MainThreadMarker,
+        root: &NSView,
+        titles: &[String],
+        targets: &mut Targets,
+        f: impl Fn() + 'static,
+    ) -> Retained<NSButton> {
+        let (b, bw) = button_as_wide(mtm, titles, targets, f);
+        let bw = bw.max(96.0);
         self.next_x -= bw;
         b.setFrame(rect(self.next_x, self.y, bw, 30.0));
         widgets::pin_bottom_right(&b);
@@ -228,6 +248,22 @@ pub fn body(w: f64, h: f64, extra: f64) -> NSRect {
     )
 }
 
+/// Show an alert and wait for the answer. A screenshot run shows none: it says yes only to
+/// one whose title contains `KIPIMO_ANSWER`.
+fn run(a: &NSAlert, _yes: NSModalResponse) -> NSModalResponse {
+    #[cfg(dev)]
+    if crate::shots::folder().is_some() {
+        let title = a.messageText().to_string();
+        let wanted = std::env::var("KIPIMO_ANSWER").is_ok_and(|w| title.contains(&w));
+        util::log(format!(
+            "alert: {title} | {} | {wanted}",
+            a.informativeText()
+        ));
+        return if wanted { _yes } else { 0 };
+    }
+    a.runModal()
+}
+
 /// Ask before something destructive. Cancel is the default button (Return), so a second
 /// Return can't move anything by accident; `true` only when `action` itself is clicked.
 pub fn confirm(title: &str, detail: &str, action: &str) -> bool {
@@ -241,7 +277,7 @@ pub fn confirm(title: &str, detail: &str, action: &str) -> bool {
     let go = a.addButtonWithTitle(&ns(action));
     go.setKeyEquivalent(&ns(""));
     go.setHasDestructiveAction(true);
-    a.runModal() == NSAlertSecondButtonReturn
+    run(&a, NSAlertSecondButtonReturn) == NSAlertSecondButtonReturn
 }
 
 /// Offer a harmless next step (like opening System Settings). `true` for `action`, the default.
@@ -252,7 +288,7 @@ pub fn ask(title: &str, detail: &str, action: &str) -> bool {
     a.setInformativeText(&ns(detail));
     a.addButtonWithTitle(&ns(action));
     a.addButtonWithTitle(&ns(&tr("Not Now")));
-    a.runModal() == NSAlertFirstButtonReturn
+    run(&a, NSAlertFirstButtonReturn) == NSAlertFirstButtonReturn
 }
 
 /// Tell the user something that needs no decision.
@@ -261,14 +297,12 @@ pub fn inform(title: &str, detail: &str) {
     let a = NSAlert::new(mtm);
     a.setMessageText(&ns(title));
     a.setInformativeText(&ns(detail));
-    a.runModal();
+    run(&a, NSAlertFirstButtonReturn);
 }
 
 /// "~/Library/Caches/…" for display.
 pub fn tilde(p: &std::path::Path) -> String {
-    let home = kipimo_clean::fake_home()
-        .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
-        .unwrap_or_default();
+    let home = kipimo_core::home_dir().unwrap_or_default();
     match p.strip_prefix(&home) {
         Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
         Ok(rest) => format!("~/{}", rest.display()),
@@ -276,13 +310,15 @@ pub fn tilde(p: &std::path::Path) -> String {
     }
 }
 
+/// "Visual Studio Code" from its bundle's path.
+pub fn app_name(bundle: &std::path::Path) -> String {
+    let name = bundle.file_stem().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
 /// "3 days ago" from Unix seconds.
 pub fn ago(unix: i64) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    crate::format::days_ago(now.saturating_sub(unix).max(0) as u64)
+    crate::format::days_ago(util::unix_now().saturating_sub(unix).max(0) as u64)
 }
 
 /// Whether Kipimo can read privacy-protected folders. `None` = can't tell.
@@ -324,7 +360,7 @@ mod tests {
 
     #[test]
     fn paths() {
-        let home = kipimo_clean::fake_home()
+        let home = kipimo_core::fake_home()
             .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap()));
         assert_eq!(tilde(&home.join("Library/Caches")), "~/Library/Caches");
         assert_eq!(

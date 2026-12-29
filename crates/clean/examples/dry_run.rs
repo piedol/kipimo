@@ -8,9 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use kipimo_clean::{
-    AppIndex, AppTarget, AppsEvent, Env, NoTrash, ScanEvent, ScanOptions, SigningReader,
-};
+use kipimo_clean::{AppIndex, AppTarget, AppsEvent, Env, ScanEvent, ScanOptions, SigningReader};
+use kipimo_core::trash::NoTrash;
 
 fn human(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];

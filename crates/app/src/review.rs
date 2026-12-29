@@ -12,7 +12,7 @@ use std::rc::{Rc, Weak};
 use kipimo_clean::{Confidence, ItemResult, Leftover, LeftoverKind, LeftoverReport, Protection};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSButton, NSTextField, NSView};
+use objc2_app_kit::{NSButton, NSRunningApplication, NSTextField, NSView};
 use objc2_foundation::NSRect;
 
 use crate::format;
@@ -50,6 +50,25 @@ impl Helper {
                 job: kipimo_startup::user_job_of_pid(p.pid),
             })
             .collect()
+    }
+
+    /// Asks apps to quit, removes launchd's jobs from this session (which stops them without a
+    /// restart) and signals the rest to end. Some take a moment.
+    pub fn stop(helpers: &[Helper]) {
+        for h in helpers {
+            if let Some(job) = &h.job {
+                if let Err(e) = kipimo_startup::stop_user_job(job) {
+                    crate::util::log(format!("couldn't stop {job}: {e}"));
+                }
+            } else if let Some(app) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(h.pid)
+            {
+                app.terminate();
+            } else {
+                // SAFETY: plain signal to a process of this user found inside the bundle.
+                unsafe { libc::kill(h.pid, libc::SIGTERM) };
+            }
+        }
     }
 
     /// "Foo Helper and fooagent".
@@ -141,8 +160,35 @@ fn kind_symbol(k: LeftoverKind) -> &'static str {
     }
 }
 
+/// Files that hold an app's settings and data, as opposed to what makes it run at login.
+fn resets(l: &Leftover) -> bool {
+    use LeftoverKind::*;
+    !matches!(l.kind, LaunchAgent | LaunchDaemon | PrivilegedHelper)
+}
+
+/// What the user asked for with the pane's buttons.
+pub enum Ask {
+    /// Move these to the Trash, with the app if there is one.
+    Move(Vec<Leftover>),
+    /// Several apps, each with the files that go with it.
+    MoveApps(Vec<Batch>),
+    /// Quit the app or its helpers.
+    Stop(ReviewApp),
+    /// Move only the app's settings and data.
+    Reset(Vec<Leftover>),
+}
+
+/// One of several apps to uninstall together, with the files ticked by default.
+#[derive(Clone)]
+pub struct Batch {
+    pub app: ReviewApp,
+    pub leftovers: Vec<Leftover>,
+}
+
 #[derive(Default)]
 struct Data {
+    /// Set instead of `app` and `report` when several apps are selected; `ticked` is theirs.
+    batch: Vec<Batch>,
     app: Option<ReviewApp>,
     report: Option<LeftoverReport>,
     ticked: Vec<bool>,
@@ -159,19 +205,14 @@ pub struct Review {
     summary: Retained<NSTextField>,
     note: Retained<NSTextField>,
     button: Retained<NSButton>,
-    reveal: Retained<NSButton>,
+    reset: Retained<NSButton>,
     spinner: Retained<objc2_app_kit::NSProgressIndicator>,
     _targets: Targets,
 }
 
 impl Review {
-    /// `on_move` gets the ticked leftovers when the user confirms.
-    pub fn new(
-        mtm: MainThreadMarker,
-        frame: NSRect,
-        on_move: impl Fn(Vec<Leftover>) + 'static,
-        on_stop: impl Fn(ReviewApp) + 'static,
-    ) -> Review {
+    pub fn new(mtm: MainThreadMarker, frame: NSRect, on: impl Fn(Ask) + 'static) -> Review {
+        let on = Rc::new(on);
         let (w, h) = (frame.size.width, frame.size.height);
         let view = crate::ui::flipped(mtm, frame);
         widgets::stretch(&view);
@@ -201,6 +242,10 @@ impl Review {
             rect(0.0, 108.0, w, h - 108.0 - 96.0),
             40.0,
             move |e| {
+                if let ListEvent::Menu(k, _) = e {
+                    let path = d.borrow().path(k);
+                    page::reveal(path.as_slice());
+                }
                 let ListEvent::Toggle(k) = e else { return };
                 let Ok(mut data) = d.try_borrow_mut() else {
                     return;
@@ -209,11 +254,11 @@ impl Review {
                     return;
                 }
                 let i = k - 1;
-                let can = data
-                    .report
-                    .as_ref()
-                    .and_then(|r| r.leftovers.get(i))
-                    .is_some_and(|l| !l.needs_admin);
+                let leftover = data.report.as_ref().and_then(|r| r.leftovers.get(i));
+                let can = match data.batch.get(i) {
+                    Some(b) => !b.app.admin_owned,
+                    None => leftover.is_some_and(|l| !l.needs_admin),
+                };
                 if can && let Some(t) = data.ticked.get_mut(i) {
                     *t = !*t;
                 }
@@ -227,6 +272,12 @@ impl Review {
             },
         ));
         *list_slot.borrow_mut() = Rc::downgrade(&list);
+        const SHOW: isize = 1;
+        let d = data.clone();
+        list.set_commands(move |k| match d.borrow().path(k) {
+            Some(_) => vec![(tr("Show in Finder"), SHOW)],
+            None => Vec::new(),
+        });
         list.add_to(&view);
 
         let mut targets = Targets::default();
@@ -238,25 +289,10 @@ impl Review {
                 | objc2_app_kit::NSAutoresizingMaskOptions::ViewMinYMargin,
         );
         view.addSubview(&note);
-        let d = data.clone();
+        let (d, asked) = (data.clone(), on.clone());
         let button = widgets::button(mtm, &tr("Move to Trash"), &mut targets, move || {
-            let running = d.borrow().app.clone().filter(|a| a.running);
-            if let Some(app) = running {
-                on_stop(app);
-                return;
-            }
-            let picked = {
-                let data = d.borrow();
-                let Some(report) = &data.report else { return };
-                report
-                    .leftovers
-                    .iter()
-                    .zip(&data.ticked)
-                    .filter(|(_, t)| **t)
-                    .map(|(l, _)| l.clone())
-                    .collect::<Vec<_>>()
-            };
-            on_move(picked);
+            let ask = d.borrow().ask();
+            asked(ask);
         });
         // Both buttons grow to fit their titles, which run longer in some languages. The
         // first also says "Stop…" while the app runs, so it fits the longer of the two.
@@ -275,20 +311,20 @@ impl Review {
         widgets::pin_bottom_right(&button);
         view.addSubview(&button);
         let d = data.clone();
-        let reveal = widgets::button(mtm, &tr("Show in Finder"), &mut targets, move || {
-            if let Some(app) = &d.borrow().app {
-                page::reveal(std::slice::from_ref(&app.path));
-            }
+        let reset = widgets::button(mtm, &tr("Reset App…"), &mut targets, move || {
+            let picked = d.borrow().picked();
+            let picked = picked.into_iter().filter(resets).collect();
+            on(Ask::Reset(picked));
         });
-        let reveal_w = fit(&reveal, &[tr("Show in Finder")]).max(146.0);
-        reveal.setFrame(rect(
-            w - MARGIN - move_w - 4.0 - reveal_w,
+        let reset_w = fit(&reset, &[tr("Reset App…")]).max(110.0);
+        reset.setFrame(rect(
+            w - MARGIN - move_w - 4.0 - reset_w,
             h - 44.0,
-            reveal_w,
+            reset_w,
             30.0,
         ));
-        widgets::pin_bottom_right(&reveal);
-        view.addSubview(&reveal);
+        widgets::pin_bottom_right(&reset);
+        view.addSubview(&reset);
         let r = Review {
             view,
             data,
@@ -298,7 +334,7 @@ impl Review {
             summary,
             note,
             button,
-            reveal,
+            reset,
             spinner,
             _targets: targets,
         };
@@ -318,7 +354,7 @@ impl Review {
         self.list.set_rows(Vec::new());
         self.list.set_hidden(true);
         self.button.setHidden(true);
-        self.reveal.setHidden(true);
+        self.reset.setHidden(true);
         widgets::spin(&self.spinner, false);
     }
 
@@ -340,12 +376,32 @@ impl Review {
         widgets::spin(&self.spinner, false);
         {
             let mut d = self.data.borrow_mut();
-            d.ticked = report.leftovers.iter().map(starts_ticked).collect();
-            d.app = app;
-            d.report = Some(report);
-            d.results = None;
-            d.busy = false;
+            *d = Data {
+                ticked: report.leftovers.iter().map(starts_ticked).collect(),
+                app,
+                report: Some(report),
+                ..Data::default()
+            };
         }
+        self.show_list();
+    }
+
+    /// Several apps to uninstall together, each with every file found for it.
+    pub fn show_batch(&self, apps: Vec<Batch>) {
+        widgets::spin(&self.spinner, false);
+        let ready = |mut b: Batch| {
+            b.leftovers.retain(starts_ticked);
+            b
+        };
+        *self.data.borrow_mut() = Data {
+            ticked: apps.iter().map(|b| !b.app.admin_owned).collect(),
+            batch: apps.into_iter().map(ready).collect(),
+            ..Data::default()
+        };
+        self.show_list();
+    }
+
+    fn show_list(&self) {
         self.list.set_empty_text("");
         self.list.set_hidden(false);
         self.refresh();
@@ -356,12 +412,13 @@ impl Review {
         widgets::spin(&self.spinner, true);
         widgets::set_text(&self.note, text);
         self.button.setEnabled(false);
+        self.reset.setEnabled(false);
         self.list.set_rows(rows(&self.data.borrow()));
     }
 
     pub fn results(&self, app: Option<ItemResult>, leftovers: Vec<ItemResult>, note: &str) {
         widgets::spin(&self.spinner, false);
-        let freed: u64 = app
+        let moved: u64 = app
             .iter()
             .chain(leftovers.iter())
             .filter(|r| r.moved())
@@ -374,16 +431,21 @@ impl Review {
         }
         widgets::set_text(
             &self.size,
-            &trf("{size} freed", &[("size", &format::bytes(freed))]),
+            &trf(
+                "{size} moved to the Trash",
+                &[("size", &format::bytes(moved))],
+            ),
         );
+        // It says what would move; the list now says what did.
+        widgets::set_text(&self.summary, "");
         widgets::set_text(&self.note, note);
         self.button.setHidden(true);
-        self.reveal.setHidden(true);
+        self.reset.setHidden(true);
         self.list.set_hidden(false);
         self.list.set_rows(rows(&self.data.borrow()));
     }
 
-    /// The app this review is about, if any.
+    /// The app this review is about, unless there are several.
     pub fn app(&self) -> Option<ReviewApp> {
         self.data.borrow().app.clone()
     }
@@ -405,7 +467,43 @@ impl Review {
             summary: self.summary.clone(),
             note: self.note.clone(),
             button: self.button.clone(),
-            reveal: self.reveal.clone(),
+            reset: self.reset.clone(),
+        }
+    }
+}
+
+impl Data {
+    fn picked(&self) -> Vec<Leftover> {
+        let all = self.report.iter().flat_map(|r| &r.leftovers);
+        let ticked = all.zip(&self.ticked).filter(|(_, t)| **t);
+        ticked.map(|(l, _)| l.clone()).collect()
+    }
+
+    fn picked_apps(&self) -> Vec<Batch> {
+        let ticked = self.batch.iter().zip(&self.ticked).filter(|(_, t)| **t);
+        ticked.map(|(b, _)| b.clone()).collect()
+    }
+
+    /// What the main button does now.
+    fn ask(&self) -> Ask {
+        match &self.app {
+            Some(app) if app.running => Ask::Stop(app.clone()),
+            _ if !self.batch.is_empty() => Ask::MoveApps(self.picked_apps()),
+            _ => Ask::Move(self.picked()),
+        }
+    }
+
+    /// The file behind a row, while there is something to choose.
+    fn path(&self, key: usize) -> Option<PathBuf> {
+        if self.results.is_some() {
+            return None;
+        }
+        let Some(i) = key.checked_sub(1) else {
+            return Some(self.app.as_ref()?.path.clone());
+        };
+        match self.batch.get(i) {
+            Some(b) => Some(b.app.path.clone()),
+            None => Some(self.report.as_ref()?.leftovers.get(i)?.path.clone()),
         }
     }
 }
@@ -419,19 +517,35 @@ struct Labels {
     summary: Retained<NSTextField>,
     note: Retained<NSTextField>,
     button: Retained<NSButton>,
-    reveal: Retained<NSButton>,
+    reset: Retained<NSButton>,
 }
 
 /// Write the title, size, summary, note and buttons for the current selection.
 fn refresh_labels(l: &Labels, d: &Data) {
+    if !d.batch.is_empty() {
+        let picked = d.picked_apps();
+        let leftovers = picked.iter().flat_map(|b| &b.leftovers);
+        let files: u64 = leftovers.clone().map(|l| l.bytes).sum();
+        let apps: u64 = picked.iter().map(|b| b.app.bytes).sum();
+        let n = picked.len() as u64;
+        widgets::set_text(&l.title, &trn(n, "{n} app", "{n} apps"));
+        widgets::set_text(&l.size, &format::bytes(apps + files));
+        let summary = tr(
+            "Files over 1 GB and those that may hold your own data stay. Select one app alone to choose them.",
+        );
+        widgets::set_text(&l.summary, &summary);
+        let note = tr(
+            "Open apps quit first. Everything goes to the Trash; Put Back in Finder restores it.",
+        );
+        widgets::set_text(&l.note, &note);
+        l.reset.setHidden(true);
+        l.button.setHidden(false);
+        l.button.setTitle(&crate::util::ns(&tr("Move to Trash")));
+        l.button.setEnabled(n > 0 && !d.busy);
+        return;
+    }
     let Some(report) = &d.report else { return };
-    let picked: Vec<&Leftover> = report
-        .leftovers
-        .iter()
-        .zip(&d.ticked)
-        .filter(|(_, t)| **t)
-        .map(|(l, _)| l)
-        .collect();
+    let picked = d.picked();
     let picked_bytes: u64 = picked.iter().map(|l| l.bytes).sum();
     let big = report
         .leftovers
@@ -465,7 +579,10 @@ fn refresh_labels(l: &Labels, d: &Data) {
                 s = format!("{s} {}", tr("Items over 1 GB start unticked."));
             }
             widgets::set_text(&l.summary, &s);
-            l.reveal.setHidden(false);
+            let can_reset = app.protected.is_none() && report.other_copy.is_none();
+            l.reset.setHidden(!can_reset);
+            l.reset
+                .setEnabled(!app.running && !d.busy && picked.iter().any(resets));
             let (enabled, note) = if let Some(p) = app.protected {
                 (
                     false,
@@ -568,6 +685,29 @@ fn rows(d: &Data) -> Vec<Row> {
         return crate::pages::result_rows(&all, 1);
     }
     let mut out = Vec::new();
+    for (i, b) in d.batch.iter().enumerate() {
+        let files: u64 = b.leftovers.iter().map(|l| l.bytes).sum();
+        let mut r = Row::new(i + 1, &b.app.name);
+        r.icon = Some(Icon::File(b.app.path.clone()));
+        r.check = Some(Check::from(d.ticked[i]));
+        r.check_enabled = !b.app.admin_owned && !d.busy;
+        r.dim = b.app.admin_owned;
+        let count = trn(b.leftovers.len() as u64, "{n} file", "{n} files");
+        r.subtitle = format!(
+            "{} · {count} · {}",
+            format::bytes(b.app.bytes),
+            format::bytes(files)
+        );
+        r.value = format::bytes(b.app.bytes + files);
+        if b.app.running {
+            r.badges.push(Badge::new(tr("Running"), Tint::Orange));
+        }
+        if b.app.admin_owned {
+            r.badges
+                .push(Badge::new(tr("Installed by an installer"), Tint::Secondary));
+        }
+        out.push(r);
+    }
     let Some(report) = &d.report else { return out };
     if let Some(app) = &d.app {
         let mut r = Row::new(0, &app.name);

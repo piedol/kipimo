@@ -95,7 +95,7 @@ fn offline_check_and_route() {
             url: "https://example.test/dl/Example-2.3.zip".into(),
             version: Some("2.3".into()),
             source: "Sparkle".into(),
-            zip: true
+            archive: true
         }
     );
 }

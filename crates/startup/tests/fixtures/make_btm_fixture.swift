@@ -1,6 +1,7 @@
-// Generates btm-v16-synthetic.btm: a Background Task Management database with made-up
-// records, archived by the real NSKeyedArchiver with the same class and field names macOS 26
-// uses (Storage / ItemRecord / BTMUserSettings). Run: swift make_btm_fixture.swift <out.btm>
+// Generates the Background Task Management databases with made-up records, archived by the real
+// NSKeyedArchiver with the class and field names macOS uses: btm-v16-synthetic.btm (macOS 26:
+// Storage / ItemRecord / BTMUserSettings, all users in one file) and btm-v18-*.btm (macOS 27:
+// an index, and a BTMUserStore per user). Run: swift make_btm_fixture.swift <fixtures folder>
 import Foundation
 
 @objc(ItemRecord) class ItemRecord: NSObject, NSCoding {
@@ -41,6 +42,19 @@ import Foundation
         c.encode(NSDictionary(), forKey: "mdmPaloadsByIdentifier")
         c.encode(["11111111-2222-3333-4444-555555555555": BTMUserSettings()] as NSDictionary,
                  forKey: "userSettingsByUserIdentifier")
+    }
+}
+
+@objc(BTMUserStore) class BTMUserStore: NSObject, NSCoding {
+    let user: String
+    let records: [ItemRecord]
+    init(_ user: String, _ records: [ItemRecord]) { self.user = user; self.records = records }
+    required init?(coder: NSCoder) { return nil }
+    func encode(with c: NSCoder) {
+        c.encode(NSMutableArray(array: records), forKey: "records")
+        c.encode(BTMUserSettings(), forKey: "userSettings")
+        c.encode(user, forKey: "userIdentifier")
+        c.encode(NSDate(timeIntervalSinceReferenceDate: 0), forKey: "lastUsedDate")
     }
 }
 
@@ -88,8 +102,21 @@ let systemRecords: [ItemRecord] = [
                 "executablePath": "/Library/PrivilegedHelperTools/com.example.helperd",
                 "url": URL(string: "file:///Library/LaunchDaemons/com.example.helperd.plist")!]),
 ]
-let archiver = NSKeyedArchiver(requiringSecureCoding: false)
-archiver.encode(Storage([user: userRecords, system: systemRecords]), forKey: "store")
-archiver.encode(16, forKey: "version")
-archiver.finishEncoding()
-try! archiver.encodedData.write(to: URL(fileURLWithPath: CommandLine.arguments[1]))
+func write(_ name: String, _ encode: (NSKeyedArchiver) -> Void) {
+    let archiver = NSKeyedArchiver(requiringSecureCoding: false)
+    encode(archiver)
+    archiver.finishEncoding()
+    let folder = URL(fileURLWithPath: CommandLine.arguments[1])
+    try! archiver.encodedData.write(to: folder.appendingPathComponent(name))
+}
+write("btm-v16-synthetic.btm") {
+    $0.encode(Storage([user: userRecords, system: systemRecords]), forKey: "store")
+    $0.encode(16, forKey: "version")
+}
+write("btm-v18-index.btm") {
+    $0.encode(18, forKey: "version")
+    $0.encode([user: NSDictionary(), system: NSDictionary()] as NSDictionary, forKey: "infoByUserIdentifier")
+    $0.encode(NSDictionary(), forKey: "mdmPayloadsByIdentifier")
+}
+write("btm-v18-user.btm") { $0.encode(BTMUserStore(user, userRecords), forKey: "userStore") }
+write("btm-v18-system.btm") { $0.encode(BTMUserStore(system, systemRecords), forKey: "userStore") }

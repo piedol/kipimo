@@ -1,4 +1,4 @@
-//! Thin wrappers over the macOS system calls the scanner needs: `getattrlistbulk` (one call reads
+//! Thin wrappers over the macOS system calls that reading folders needs: `getattrlistbulk` (one call reads
 //! the name, type, flags, inode, link count and allocated size of many directory entries at once,
 //! with no per-file `lstat`), `openat`/`fstat`/`fstatfs`, the mount table (`getfsstat`), the APFS
 //! firmlink list, and the I/O policy that stops a scan from downloading iCloud placeholders.
@@ -13,10 +13,10 @@ use std::path::{Component, Path, PathBuf};
 /// `<sys/attr.h>`: per-entry error code, placed right after `ATTR_CMN_RETURNED_ATTRS`.
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 /// `<sys/stat.h>`: the object is a dataless placeholder (iCloud "Optimise Mac Storage").
-pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
+pub const SF_DATALESS: u32 = 0x4000_0000;
 /// `<sys/stat.h>`: a macOS data vault; only processes with a private Apple entitlement may read
 /// it, Full Disk Access or not.
-pub(crate) const UF_DATAVAULT: u32 = 0x0000_0080;
+pub const UF_DATAVAULT: u32 = 0x0000_0080;
 /// `<sys/stat.h>` extended flags (`ATTR_CMNEXT_EXT_FLAGS`): the file may share blocks with an
 /// APFS clone.
 const EF_MAY_SHARE_BLOCKS: u64 = 0x1;
@@ -35,7 +35,7 @@ unsafe extern "C" {
 
 /// Makes this thread fail with `EDEADLK` instead of downloading a dataless (cloud-only) file or
 /// folder when it touches one, so sizing a folder never pulls data from iCloud.
-pub(crate) fn disable_dataless_materialization() {
+pub fn disable_dataless_materialization() {
     // SAFETY: plain syscall wrapper with constant arguments.
     unsafe {
         setiopolicy_np(
@@ -46,12 +46,27 @@ pub(crate) fn disable_dataless_materialization() {
     }
 }
 
+/// Reading a file on this thread leaves its "last opened" date alone.
+pub fn keep_access_times() {
+    // `<sys/resource.h>`.
+    const IOPOL_TYPE_VFS_ATIME_UPDATES: c_int = 2;
+    const IOPOL_ATIME_UPDATES_OFF: c_int = 1;
+    // SAFETY: plain syscall wrapper with constant arguments.
+    unsafe {
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_ATIME_UPDATES,
+            IOPOL_SCOPE_THREAD,
+            IOPOL_ATIME_UPDATES_OFF,
+        );
+    }
+}
+
 fn cstring(bytes: &[u8]) -> io::Result<CString> {
     CString::new(bytes).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
 /// An open directory file descriptor, closed on drop.
-pub(crate) struct Dir {
+pub struct Dir {
     fd: c_int,
 }
 
@@ -79,7 +94,7 @@ fn openat_dir(dirfd: c_int, name: &CStr) -> io::Result<Dir> {
 }
 
 /// Information about an open directory itself.
-pub(crate) struct DirStat {
+pub struct DirStat {
     pub dev: u64,
     pub ino: u64,
     /// Allocated bytes of the directory object itself (0 on APFS, a few KB on HFS+).
@@ -134,9 +149,112 @@ impl Dir {
     }
 }
 
+/// Changing what is in a folder, always relative to its open descriptor: a link or a folder put
+/// in the way after a check can't redirect any of it.
+impl Dir {
+    pub fn child(&self, name: &CStr) -> io::Result<Dir> {
+        openat_dir(self.fd, name)
+    }
+
+    /// The names in the folder, without `.` and `..`.
+    pub fn names(&self) -> io::Result<Vec<CString>> {
+        // `fdopendir` takes over the descriptor it gets, and a duplicate would share its
+        // position: open the folder again.
+        let own = self.child(c".")?;
+        // SAFETY: a valid directory descriptor, handed over on success.
+        let stream = unsafe { libc::fdopendir(own.fd) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        std::mem::forget(own);
+        let mut names = Vec::new();
+        loop {
+            // SAFETY: `stream` is open; the entry is copied before the next call.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is NUL-terminated.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name != c"." && name != c".." {
+                names.push(name.to_owned());
+            }
+        }
+        // SAFETY: opened above; this closes its descriptor too.
+        unsafe { libc::closedir(stream) };
+        Ok(names)
+    }
+
+    /// `lstat` of an entry.
+    pub fn entry(&self, name: &CStr) -> io::Result<libc::stat> {
+        // SAFETY: zeroed `stat` is a valid out-parameter; the result is checked.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let flags = libc::AT_SYMLINK_NOFOLLOW;
+        if unsafe { libc::fstatat(self.fd, name.as_ptr(), &mut st, flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(st)
+    }
+
+    /// The bytes an APFS file shares with no clone, or `None` where that isn't known.
+    pub fn private_size(&self, name: &CStr) -> Option<u64> {
+        // SAFETY: zeroed is valid for this plain struct.
+        let mut list: libc::attrlist = unsafe { std::mem::zeroed() };
+        list.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        list.commonattr = libc::ATTR_CMN_RETURNED_ATTRS;
+        list.forkattr = libc::ATTR_CMNEXT_PRIVATESIZE;
+        let mut buf = [0u64; 8];
+        // SAFETY: `list` and `buf` are valid for the sizes given; the result is checked.
+        let r = unsafe {
+            libc::getattrlistat(
+                self.fd,
+                name.as_ptr(),
+                (&mut list as *mut libc::attrlist).cast(),
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf),
+                u64::from(libc::FSOPT_NOFOLLOW | libc::FSOPT_ATTR_CMN_EXTENDED) as _,
+            )
+        };
+        if r != 0 {
+            return None;
+        }
+        // SAFETY: 64 initialised bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 64) };
+        parse_entry(bytes)?.private_size
+    }
+
+    /// Deletes an entry for good: a file or link, or an empty folder.
+    pub fn delete(&self, name: &CStr, folder: bool) -> io::Result<()> {
+        let flags = if folder { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: a valid descriptor and C string.
+        if unsafe { libc::unlinkat(self.fd, name.as_ptr(), flags) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Lets the user read and change a folder in this one (not a link).
+    pub fn unlock(&self, name: &CStr) -> io::Result<()> {
+        let mode = self.entry(name)?.st_mode | 0o700;
+        // SAFETY: as above.
+        let r = unsafe {
+            libc::fchmodat(
+                self.fd,
+                name.as_ptr(),
+                mode & 0o7777,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 /// The kind of a directory entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Kind {
+pub enum Kind {
     Dir,
     File,
     Symlink,
@@ -144,7 +262,7 @@ pub(crate) enum Kind {
 }
 
 /// One directory entry as returned by `getattrlistbulk`.
-pub(crate) struct BulkEntry<'a> {
+pub struct BulkEntry<'a> {
     pub name: &'a [u8],
     pub kind: Kind,
     /// `st_flags` (`SF_FIRMLINK`, `SF_DATALESS`, ...).
@@ -164,7 +282,7 @@ pub(crate) struct BulkEntry<'a> {
 }
 
 /// Reads whole directories with `getattrlistbulk`, reusing one buffer.
-pub(crate) struct BulkReader {
+pub struct BulkReader {
     buf: Vec<u64>,
 }
 
@@ -258,6 +376,12 @@ fn parse_entry(b: &[u8]) -> Option<BulkEntry<'_>> {
     Some(entry)
 }
 
+impl Default for BulkReader {
+    fn default() -> Self {
+        BulkReader::new()
+    }
+}
+
 impl BulkReader {
     pub fn new() -> Self {
         BulkReader {
@@ -346,7 +470,7 @@ impl BulkReader {
 
 /// A mounted volume, from the mount table or `fstatfs`.
 #[derive(Clone, Debug)]
-pub(crate) struct Volume {
+pub struct Volume {
     pub mount_point: PathBuf,
     pub fs_type: String,
     pub local: bool,
@@ -389,7 +513,7 @@ impl Volume {
 }
 
 /// The mount table, read without waiting on unresponsive network volumes (`MNT_NOWAIT`).
-pub(crate) fn mounts() -> Vec<Volume> {
+pub fn mounts() -> Vec<Volume> {
     // SAFETY: a null buffer asks for the count; the second call fills our own buffer.
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     if count <= 0 {
@@ -408,7 +532,7 @@ pub(crate) fn mounts() -> Vec<Volume> {
 }
 
 /// Mount table indexed by mount point.
-pub(crate) fn mounts_by_path() -> HashMap<PathBuf, Volume> {
+pub fn mounts_by_path() -> HashMap<PathBuf, Volume> {
     mounts()
         .into_iter()
         .map(|volume| (volume.mount_point.clone(), volume))
@@ -416,13 +540,13 @@ pub(crate) fn mounts_by_path() -> HashMap<PathBuf, Volume> {
 }
 
 /// `lstat` returning device, inode, allocated bytes and link count.
-pub(crate) struct ItemStat {
+pub struct ItemStat {
     pub is_dir: bool,
     pub alloc: u64,
     pub link_count: u64,
 }
 
-pub(crate) fn lstat(path: &Path) -> io::Result<ItemStat> {
+pub fn lstat(path: &Path) -> io::Result<ItemStat> {
     let c = cstring(path.as_os_str().as_bytes())?;
     // SAFETY: zeroed `stat` is a valid out-parameter; the result is checked.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -437,7 +561,7 @@ pub(crate) fn lstat(path: &Path) -> io::Result<ItemStat> {
 }
 
 /// `stat` (following firmlinks and symlinks) returning `(device, inode)`.
-pub(crate) fn dev_ino(path: &Path) -> Option<(u64, u64)> {
+pub fn dev_ino(path: &Path) -> Option<(u64, u64)> {
     let c = cstring(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: as above.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -451,7 +575,7 @@ pub(crate) fn dev_ino(path: &Path) -> Option<(u64, u64)> {
 /// `/Applications` that are really folders of the Data volume, which is also mounted at
 /// `/System/Volumes/Data`. Returns `(device, inode) -> firmlink path` for every firmlink inside
 /// `root`, so a scan can show the folder once, at its familiar path, and skip the duplicate view.
-pub(crate) fn firmlinks_within(root: &Path) -> HashMap<(u64, u64), PathBuf> {
+pub fn firmlinks_within(root: &Path) -> HashMap<(u64, u64), PathBuf> {
     let mut map = HashMap::new();
     let Ok(text) = std::fs::read_to_string("/usr/share/firmlinks") else {
         return map;
@@ -475,12 +599,12 @@ pub(crate) fn firmlinks_within(root: &Path) -> HashMap<(u64, u64), PathBuf> {
 }
 
 /// The real path of `path` (symlinks resolved), via `realpath(3)`.
-pub(crate) fn real_path(path: &Path) -> io::Result<PathBuf> {
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
     std::fs::canonicalize(path)
 }
 
 /// Volume name of the volume mounted at `mount_point` ("Macintosh HD", "Backup", ...).
-pub(crate) fn volume_name(mount_point: &Path) -> Option<String> {
+pub fn volume_name(mount_point: &Path) -> Option<String> {
     let c = cstring(mount_point.as_os_str().as_bytes()).ok()?;
     let mut list = libc::attrlist {
         bitmapcount: libc::ATTR_BIT_MAP_COUNT,
@@ -521,7 +645,7 @@ pub(crate) fn volume_name(mount_point: &Path) -> Option<String> {
 }
 
 /// Whether any running process's executable lives inside `path` (libproc).
-pub(crate) fn runs_inside(path: &Path) -> bool {
+pub fn runs_inside(path: &Path) -> bool {
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // SAFETY: a null buffer asks for the number of pids.
     let n = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
@@ -540,33 +664,14 @@ pub(crate) fn runs_inside(path: &Path) -> bool {
     })
 }
 
-/// The user's home folder (from `$HOME`, falling back to the password database).
-pub(crate) fn home_dir() -> Option<PathBuf> {
-    if let Some(home) = crate::fake_home() {
-        return Some(home);
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return Some(PathBuf::from(home));
-    }
-    // SAFETY: getpwuid returns a pointer to static storage or null; we copy out immediately.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() || (*pw).pw_dir.is_null() {
-            return None;
-        }
-        let dir = CStr::from_ptr((*pw).pw_dir);
-        Some(PathBuf::from(OsStr::from_bytes(dir.to_bytes())))
-    }
-}
-
 /// Whether `errno` means the folder is protected by macOS privacy controls (TCC) rather than
 /// ordinary Unix permissions: TCC denials return `EPERM`, permission bits return `EACCES`.
-pub(crate) fn is_privacy_denial(err: &io::Error) -> bool {
+pub fn is_privacy_denial(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::EPERM)
 }
 
 /// `EDEADLK` is what a dataless (cloud-only) item returns once materialisation is disabled.
-pub(crate) fn is_dataless_error(err: &io::Error) -> bool {
+pub fn is_dataless_error(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::EDEADLK)
 }
 

@@ -5,7 +5,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use crate::env::Env;
-use crate::native::{self, TrashError};
+use kipimo_core::trash::TrashError;
+
+use crate::native;
 use crate::types::{ItemOutcome, ItemResult, SkipReason};
 
 /// Where an item is allowed to live.
@@ -15,6 +17,8 @@ pub(crate) enum Zone<'a> {
     Home,
     /// An app bundle directly in one of these folders, or one subfolder down.
     AppDirs(&'a [PathBuf]),
+    /// A file directly in this folder.
+    FilesIn(&'a Path),
 }
 
 /// Folders under the home that are never moved themselves, whatever a caller passes.
@@ -92,6 +96,11 @@ pub(crate) fn preflight(env: &Env, path: &Path, zone: Zone<'_>) -> Result<PathBu
                 return Err(SkipReason::NotACandidate);
             }
         }
+        Zone::FilesIn(dir) => {
+            if fs::canonicalize(dir).ok().as_deref() != Some(&real_parent) || !meta.is_file() {
+                return Err(SkipReason::OutsideHome);
+            }
+        }
         Zone::AppDirs(dirs) => {
             let ok = dirs
                 .iter()
@@ -118,7 +127,7 @@ pub(crate) fn preflight(env: &Env, path: &Path, zone: Zone<'_>) -> Result<PathBu
     Ok(real)
 }
 
-/// Checks and moves one item to the Trash through the environment's [`crate::Trasher`].
+/// Checks and moves one item to the Trash through the environment's [`kipimo_core::trash::Trasher`].
 pub(crate) fn move_to_trash(env: &Env, path: &Path, bytes: u64, zone: Zone<'_>) -> ItemResult {
     let real = match preflight(env, path, zone) {
         Ok(real) => real,

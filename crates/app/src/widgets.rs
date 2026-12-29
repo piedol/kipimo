@@ -14,9 +14,9 @@ use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_clas
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize,
     NSImageView, NSLineBreakMode, NSPopUpButton, NSProgressIndicator, NSProgressIndicatorStyle,
-    NSTextAlignment, NSTextField, NSView,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSTextAlignment, NSTextField, NSView,
 };
-use objc2_foundation::{NSObject, NSRect};
+use objc2_foundation::{NSArray, NSObject, NSRect};
 
 use crate::ui::{self, Weight, rect};
 use crate::util::ns;
@@ -187,6 +187,35 @@ pub fn popup(
     p
 }
 
+/// A row of choices running `f` with the picked one's index, as wide as its titles need.
+pub fn segments(
+    mtm: MainThreadMarker,
+    titles: &[String],
+    targets: &mut Targets,
+    f: impl Fn(usize) + 'static,
+) -> Retained<NSSegmentedControl> {
+    let labels: Vec<_> = titles.iter().map(|t| ns(t)).collect();
+    // SAFETY: no target yet; `Targets::on` sets it below.
+    let c = unsafe {
+        NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+            &NSArray::from_retained_slice(&labels),
+            NSSegmentSwitchTracking::SelectOne,
+            None,
+            None,
+            mtm,
+        )
+    };
+    c.setSelectedSegment(0);
+    c.setControlSize(NSControlSize::Small);
+    c.sizeToFit();
+    let mut frame = c.frame();
+    frame.size.width = frame.size.width.max(200.0);
+    c.setFrame(frame);
+    let me = c.clone();
+    targets.on(&c, move || f(me.selectedSegment().max(0) as usize));
+    c
+}
+
 /// A small spinning progress indicator, hidden while stopped.
 pub fn spinner(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSProgressIndicator> {
     let s = NSProgressIndicator::initWithFrame(NSProgressIndicator::alloc(mtm), frame);
@@ -226,6 +255,15 @@ pub fn symbol_view(
     v.setImage(ui::symbol(symbol, points).as_deref());
     v.setContentTintColor(Some(&tint.color()));
     v
+}
+
+/// Moves a view's top edge (in a flipped parent) and keeps the other three, which follow the
+/// window's size.
+pub fn set_top(v: &NSView, y: f64) {
+    let mut f = v.frame();
+    f.size.height += f.origin.y - y;
+    f.origin.y = y;
+    v.setFrame(f);
 }
 
 /// Autoresizing shorthands for views in a flipped container.

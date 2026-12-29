@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -241,7 +241,8 @@ fn cpu_time_ns(pid: i32) -> Option<u64> {
     None
 }
 
-fn pid_path(pid: i32) -> Option<std::path::PathBuf> {
+/// Where a process's executable is.
+pub fn pid_path(pid: i32) -> Option<std::path::PathBuf> {
     let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     // SAFETY: the buffer holds `len` bytes.
     let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
@@ -253,14 +254,8 @@ fn pid_path(pid: i32) -> Option<std::path::PathBuf> {
 
 /// A readable process name: the executable's file name (not truncated like `p_comm`).
 pub fn process_name(pid: i32) -> String {
-    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: the buffer holds `len` bytes.
-    let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    if n > 0 {
-        let path = String::from_utf8_lossy(&buf[..n as usize]).into_owned();
-        if let Some(name) = path.rsplit('/').next().filter(|s| !s.is_empty()) {
-            return name.to_string();
-        }
+    if let Some(name) = pid_path(pid).as_deref().and_then(|p| p.file_name()) {
+        return name.to_string_lossy().into_owned();
     }
     let mut buf = [0u8; 64];
     // SAFETY: the buffer holds 64 bytes.
@@ -349,6 +344,71 @@ impl ProcessSampler {
     }
 }
 
+/// A process is busy while it averages this much of one core between two updates.
+const BUSY_PERCENT: f32 = 80.0;
+
+/// Processes that keep a core busy without a break. Feed it about once a minute.
+pub struct LongRunners {
+    prev: HashMap<i32, u64>,
+    at: Instant,
+    /// When each busy process's streak began.
+    since: HashMap<i32, Instant>,
+}
+
+impl Default for LongRunners {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LongRunners {
+    pub fn new() -> Self {
+        LongRunners {
+            prev: ProcessSampler::snapshot(),
+            at: Instant::now(),
+            since: HashMap::new(),
+        }
+    }
+
+    /// When it last looked.
+    pub fn sampled(&self) -> Instant {
+        self.at
+    }
+
+    /// Every busy process and for how long, longest first. `skip` ends a process's streak.
+    pub fn update(&mut self, skip: impl Fn(i32) -> bool) -> Vec<(i32, Duration)> {
+        self.advance(ProcessSampler::snapshot(), Instant::now(), skip)
+    }
+
+    fn advance(
+        &mut self,
+        cur: HashMap<i32, u64>,
+        now: Instant,
+        skip: impl Fn(i32) -> bool,
+    ) -> Vec<(i32, Duration)> {
+        let wall = now.duration_since(self.at).as_nanos() as u64;
+        let mut busy = HashMap::new();
+        for (pid, percent) in rank(&self.prev, &cur, wall, usize::MAX) {
+            if percent < BUSY_PERCENT {
+                break;
+            }
+            if !skip(pid) {
+                busy.insert(pid, *self.since.get(&pid).unwrap_or(&self.at));
+            }
+        }
+        self.since = busy;
+        self.prev = cur;
+        self.at = now;
+        let mut v: Vec<_> = self
+            .since
+            .iter()
+            .map(|(pid, since)| (*pid, now.duration_since(*since)))
+            .collect();
+        v.sort_by_key(|(pid, d)| (std::cmp::Reverse(*d), *pid));
+        v
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +461,32 @@ mod tests {
                 .iter()
                 .all(|(p, _)| *p != 5 && *p != 2)
         );
+    }
+
+    #[test]
+    fn a_streak_ends_when_the_process_rests() {
+        let start = Instant::now();
+        let mut l = LongRunners {
+            prev: HashMap::from([(1, 0), (2, 0)]),
+            at: start,
+            since: HashMap::new(),
+        };
+        let at = |minutes: u64| start + Duration::from_secs(60 * minutes);
+        let secs = |s: u64| s * 1_000_000_000;
+        // Both take a full core for a minute, then pid 2 rests for one and starts again.
+        let mut step = |m, one, two, skip: fn(i32) -> bool| {
+            l.advance(HashMap::from([(1, secs(one)), (2, secs(two))]), at(m), skip)
+        };
+        let minutes = |m: u64| Duration::from_secs(60 * m);
+        assert_eq!(step(1, 60, 60, |_| false).len(), 2);
+        assert_eq!(step(2, 120, 61, |_| false), [(1, minutes(2))]);
+        assert_eq!(
+            step(3, 180, 121, |_| false),
+            [(1, minutes(3)), (2, minutes(1))]
+        );
+        // Skipped (its app is in front): the streak starts over.
+        assert_eq!(step(4, 240, 122, |pid| pid == 1), []);
+        assert_eq!(step(5, 300, 122, |_| false), [(1, minutes(1))]);
     }
 
     #[test]

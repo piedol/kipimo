@@ -1,53 +1,50 @@
-//! The tools window ("Open Kipimo"): five tabs, Clean up, Uninstall, Space,
-//! Startup items and Updates. Each tab shows a [`ToolPage`]; until the
-//! integration step registers real pages, a placeholder says what's coming.
+//! The tools window ("Open Kipimo"): a sidebar of tools and the page of the one picked.
 //!
-//! ## Adding a tool page (integration step)
-//!
-//! ```ignore
-//! struct CleanPage { /* scan state, cancel flag, views */ }
-//! impl ToolPage for CleanPage {
-//!     fn view(&mut self, mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> { … }
-//!     fn shown(&mut self) { /* start a scan on a background queue */ }
-//!     fn closed(&mut self) { /* set the cancel flag, drop results */ }
-//! }
-//! tools_window::register(Tab::Clean, || Box::new(CleanPage::new()));
-//! ```
-//! Register at launch (before the window first opens). Pages are created when
-//! the window opens and dropped when it closes, so a closed window holds nothing.
-//! Run engine calls off the main thread and wrap them in `catch_unwind`.
+//! A page ([`ToolPage`]) is built the first time its tool is picked and dropped when the
+//! window closes, so a closed window holds nothing. [`crate::pages::make`] creates them.
 
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSColor, NSImageView, NSTabView,
-    NSTabViewDelegate, NSTabViewItem, NSTextAlignment, NSTextField, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSColor,
+    NSControlTextEditingDelegate, NSScrollView, NSTableColumn, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewStyle, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
+    NSWindowTitleVisibility,
 };
-use objc2_foundation::{NSNotification, NSObjectProtocol, NSRect, NSSize};
+use objc2_foundation::{NSIndexSet, NSNotification, NSObjectProtocol, NSRect, NSSize};
 
 use crate::i18n::tr;
 use crate::ui::{self, Weight, rect};
 use crate::util::{self, ns};
+use crate::widgets::{self, Tint};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tab {
+    Smart,
     Clean,
+    Clutter,
     Uninstall,
     Space,
     Startup,
+    Maintenance,
+    Privacy,
     Updates,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 9] = [
+        Tab::Smart,
         Tab::Clean,
+        Tab::Clutter,
         Tab::Uninstall,
         Tab::Space,
         Tab::Startup,
+        Tab::Maintenance,
+        Tab::Privacy,
         Tab::Updates,
     ];
 
@@ -57,10 +54,14 @@ impl Tab {
 
     pub fn key(self) -> &'static str {
         match self {
+            Tab::Smart => "smart",
             Tab::Clean => "clean",
+            Tab::Clutter => "clutter",
             Tab::Uninstall => "uninstall",
             Tab::Space => "space",
             Tab::Startup => "startup",
+            Tab::Maintenance => "maintenance",
+            Tab::Privacy => "privacy",
             Tab::Updates => "updates",
         }
     }
@@ -71,123 +72,69 @@ impl Tab {
 
     pub fn title(self) -> String {
         match self {
+            Tab::Smart => tr("Smart Scan"),
             Tab::Clean => tr("Clean up"),
+            Tab::Clutter => tr("Clutter"),
             Tab::Uninstall => tr("Uninstall"),
             Tab::Space => tr("Space"),
             Tab::Startup => tr("Startup items"),
+            Tab::Maintenance => tr("Maintenance"),
+            Tab::Privacy => tr("Privacy"),
             Tab::Updates => tr("Updates"),
         }
     }
 
     pub fn symbol(self) -> &'static str {
         match self {
-            Tab::Clean => "sparkles",
+            Tab::Smart => "sparkles",
+            Tab::Clean => "bubbles.and.sparkles",
+            Tab::Clutter => "square.on.square",
             Tab::Uninstall => "trash",
             Tab::Space => "chart.bar.doc.horizontal",
             Tab::Startup => "power",
+            Tab::Maintenance => "wrench.and.screwdriver",
+            Tab::Privacy => "hand.raised",
             Tab::Updates => "arrow.down.circle",
-        }
-    }
-
-    fn blurb(self) -> String {
-        match self {
-            Tab::Clean => tr(
-                "Finds caches, logs, developer leftovers and other junk, shows how much each category takes, and moves what you tick to the Trash.",
-            ),
-            Tab::Uninstall => tr(
-                "Moves an app and the files it left around your Library to the Trash in one step.",
-            ),
-            Tab::Space => tr(
-                "Sizes your folders quickly so you can see what fills the disk, drill down, reveal items in Finder or move them to the Trash.",
-            ),
-            Tab::Startup => tr(
-                "Lists everything set to start automatically, with who signed it. Unsigned or unknown items stand out.",
-            ),
-            Tab::Updates => tr(
-                "Checks each app's own update feed and the App Store for newer versions, with links to get them.",
-            ),
         }
     }
 }
 
-/// One tab's content.
+/// A line in the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Line {
+    Files,
+    Apps,
+    Mac,
+    Tool(Tab),
+}
+
+const SIDEBAR: [Line; 12] = [
+    Line::Tool(Tab::Smart),
+    Line::Files,
+    Line::Tool(Tab::Clean),
+    Line::Tool(Tab::Clutter),
+    Line::Tool(Tab::Space),
+    Line::Apps,
+    Line::Tool(Tab::Uninstall),
+    Line::Tool(Tab::Updates),
+    Line::Mac,
+    Line::Tool(Tab::Startup),
+    Line::Tool(Tab::Maintenance),
+    Line::Tool(Tab::Privacy),
+];
+
+/// One tool's page.
 pub trait ToolPage {
     /// Build the page's view. It is sized to `frame` and should resize with the window.
     fn view(&mut self, mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView>;
-    /// The tab became visible (also when the window opens on this tab).
+    /// The page became visible.
     fn shown(&mut self) {}
     /// The window is closing: stop work and drop results.
     fn closed(&mut self) {}
 }
 
-type Factory = fn() -> Box<dyn ToolPage>;
-
-/// The page shown until a tool registers its own.
-struct Placeholder(Tab);
-
-impl ToolPage for Placeholder {
-    fn view(&mut self, mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
-        let root = NSView::initWithFrame(NSView::alloc(mtm), frame);
-        root.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewWidthSizable
-                | NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-        let (w, h) = (420.0, 200.0);
-        let col = ui::flipped(
-            mtm,
-            rect(
-                (frame.size.width - w) / 2.0,
-                (frame.size.height - h) / 2.0,
-                w,
-                h,
-            ),
-        );
-        col.setAutoresizingMask(
-            NSAutoresizingMaskOptions::ViewMinXMargin
-                | NSAutoresizingMaskOptions::ViewMaxXMargin
-                | NSAutoresizingMaskOptions::ViewMinYMargin
-                | NSAutoresizingMaskOptions::ViewMaxYMargin,
-        );
-        let icon = NSImageView::initWithFrame(
-            NSImageView::alloc(mtm),
-            rect((w - 48.0) / 2.0, 0.0, 48.0, 48.0),
-        );
-        icon.setImage(ui::symbol(self.0.symbol(), 34.0).as_deref());
-        icon.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
-        col.addSubview(&icon);
-        let title = ui::label(
-            mtm,
-            &self.0.title(),
-            17.0,
-            Weight::Semibold,
-            &NSColor::labelColor(),
-        );
-        title.setAlignment(NSTextAlignment::Center);
-        title.setFrame(rect(0.0, 60.0, w, 22.0));
-        col.addSubview(&title);
-        let blurb = NSTextField::wrappingLabelWithString(&ns(&self.0.blurb()), mtm);
-        blurb.setFont(Some(&ui::font(13.0, Weight::Regular)));
-        blurb.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        blurb.setAlignment(NSTextAlignment::Center);
-        blurb.setFrame(rect(0.0, 90.0, w, 54.0));
-        col.addSubview(&blurb);
-        let note = ui::label(
-            mtm,
-            &tr("Arrives with the next build."),
-            11.0,
-            Weight::Regular,
-            &NSColor::tertiaryLabelColor(),
-        );
-        note.setAlignment(NSTextAlignment::Center);
-        note.setFrame(rect(0.0, 156.0, w, 15.0));
-        col.addSubview(&note);
-        root.addSubview(&col);
-        root
-    }
-}
-
 define_class!(
-    // SAFETY: NSObject subclass acting as window and tab-view delegate; no Drop impl.
+    // SAFETY: NSObject subclass acting as the window's and the sidebar's delegate; no Drop impl.
     #[unsafe(super = objc2_foundation::NSObject)]
     #[thread_kind = MainThreadOnly]
     #[name = "KipimoToolsDelegate"]
@@ -205,46 +152,144 @@ define_class!(
         }
     }
 
-    unsafe impl NSTabViewDelegate for Delegate {
-        #[unsafe(method(tabView:didSelectTabViewItem:))]
-        fn did_select(&self, tabs: &NSTabView, item: Option<&NSTabViewItem>) {
-            let i = item
-                .map(|it| tabs.indexOfTabViewItem(it))
-                .unwrap_or(0)
-                .max(0) as usize;
-            if let Some(&t) = Tab::ALL.get(i) {
+    unsafe impl NSTableViewDataSource for Delegate {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _t: &NSTableView) -> isize {
+            SIDEBAR.len() as isize
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for Delegate {}
+
+    unsafe impl NSTableViewDelegate for Delegate {
+        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
+        fn view_for(
+            &self,
+            _t: &NSTableView,
+            _col: Option<&NSTableColumn>,
+            row: isize,
+        ) -> Option<Retained<NSView>> {
+            SIDEBAR
+                .get(row as usize)
+                .map(|l| sidebar_cell(self.mtm(), *l))
+        }
+
+        #[unsafe(method(tableView:heightOfRow:))]
+        fn height_of_row(&self, _t: &NSTableView, row: isize) -> f64 {
+            match SIDEBAR.get(row as usize) {
+                Some(Line::Tool(_)) => 30.0,
+                _ => 28.0,
+            }
+        }
+
+        #[unsafe(method(tableView:shouldSelectRow:))]
+        fn should_select(&self, _t: &NSTableView, row: isize) -> bool {
+            matches!(SIDEBAR.get(row as usize), Some(Line::Tool(_)))
+        }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_changed(&self, n: &NSNotification) {
+            let Some(table) = n.object().and_then(|o| o.downcast::<NSTableView>().ok()) else {
+                return;
+            };
+            if let Some(Line::Tool(t)) = SIDEBAR.get(table.selectedRow().max(0) as usize) {
+                let t = *t;
                 util::main_async(move || page_shown(t));
             }
         }
     }
 );
 
+const SIDEBAR_W: f64 = 190.0;
+/// The title bar, which the window's content runs under.
+const TITLE_H: f64 = 28.0;
+
+fn sidebar_cell(mtm: MainThreadMarker, line: Line) -> Retained<NSView> {
+    let w = SIDEBAR_W - 20.0;
+    let heading = |title: String| {
+        let v = ui::flipped(mtm, rect(0.0, 0.0, w, 28.0));
+        let l = widgets::text(mtm, &title, 11.0, Weight::Semibold, Tint::Secondary);
+        l.setFrame(rect(4.0, 10.0, w - 8.0, 15.0));
+        v.addSubview(&l);
+        v
+    };
+    match line {
+        Line::Files => heading(tr("Files")),
+        Line::Apps => heading(tr("Apps")),
+        Line::Mac => heading(tr("Your Mac")),
+        Line::Tool(t) => {
+            let v = ui::flipped(mtm, rect(0.0, 0.0, w, 30.0));
+            let icon = widgets::symbol_view(
+                mtm,
+                rect(4.0, 5.0, 20.0, 20.0),
+                t.symbol(),
+                13.0,
+                Tint::Blue,
+            );
+            v.addSubview(&icon);
+            let l = widgets::text(mtm, &t.title(), 13.0, Weight::Regular, Tint::Normal);
+            l.setFrame(rect(30.0, 6.0, w - 34.0, 18.0));
+            v.addSubview(&l);
+            v
+        }
+    }
+}
+
+fn sidebar(
+    mtm: MainThreadMarker,
+    h: f64,
+    delegate: &Delegate,
+) -> (Retained<NSView>, Retained<NSTableView>) {
+    let back = NSVisualEffectView::initWithFrame(
+        NSVisualEffectView::alloc(mtm),
+        rect(0.0, 0.0, SIDEBAR_W, h),
+    );
+    back.setMaterial(NSVisualEffectMaterial::Sidebar);
+    back.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    back.setAutoresizingMask(NSAutoresizingMaskOptions::ViewHeightSizable);
+    // The effect view isn't flipped: the list ends below the title bar.
+    let frame = rect(0.0, 0.0, SIDEBAR_W, h - TITLE_H - 6.0);
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+    scroll.setHasVerticalScroller(true);
+    scroll.setAutohidesScrollers(true);
+    scroll.setBorderType(NSBorderType::NoBorder);
+    scroll.setDrawsBackground(false);
+    widgets::stretch(&scroll);
+    let table = NSTableView::initWithFrame(NSTableView::alloc(mtm), frame);
+    let col = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), &ns("tools"));
+    col.setWidth(SIDEBAR_W - 20.0);
+    table.addTableColumn(&col);
+    table.setHeaderView(None);
+    table.setStyle(NSTableViewStyle::SourceList);
+    table.setBackgroundColor(&NSColor::clearColor());
+    table.setAllowsEmptySelection(false);
+    // SAFETY: the window's state keeps the delegate alive as long as the table.
+    unsafe {
+        table.setDataSource(Some(ProtocolObject::from_ref(delegate)));
+        table.setDelegate(Some(ProtocolObject::from_ref(delegate)));
+    }
+    scroll.setDocumentView(Some(&table));
+    back.addSubview(&scroll);
+    (Retained::into_super(back), table)
+}
+
+struct Built {
+    tab: Tab,
+    page: Box<dyn ToolPage>,
+    view: Retained<NSView>,
+}
+
 struct State {
     window: Retained<NSWindow>,
-    tabs: Retained<NSTabView>,
+    table: Retained<NSTableView>,
+    /// Where the pages go.
+    area: Retained<NSView>,
     _delegate: Retained<Delegate>,
-    pages: Vec<(Tab, Box<dyn ToolPage>)>,
+    pages: Vec<Built>,
 }
 
 thread_local! {
-    static FACTORIES: RefCell<Vec<(Tab, Factory)>> = const { RefCell::new(Vec::new()) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
-}
-
-/// Use `factory` for a tab from now on (replaces the placeholder).
-#[allow(dead_code)] // Extension point for the integration step.
-pub fn register(tab: Tab, factory: Factory) {
-    FACTORIES.with(|f| {
-        let mut f = f.borrow_mut();
-        f.retain(|(t, _)| *t != tab);
-        f.push((tab, factory));
-    });
-}
-
-fn make_page(tab: Tab) -> Box<dyn ToolPage> {
-    FACTORIES
-        .with(|f| f.borrow().iter().find(|(t, _)| *t == tab).map(|(_, f)| f()))
-        .unwrap_or_else(|| Box::new(Placeholder(tab)))
 }
 
 /// Open the window on a tab. From the menu-bar app this goes to the tools
@@ -257,16 +302,11 @@ pub fn show(tab: Tab) {
 pub fn show_path(path: &str) {
     if crate::tools_process::is_child() {
         let (tab, rest) = path.split_once('/').unwrap_or((path, ""));
-        let tab = Tab::from_key(tab).unwrap_or(Tab::Clean);
+        let tab = Tab::from_key(tab).unwrap_or(Tab::Smart);
         show_here(tab);
-        // Development builds: `tools/space/<path>` scans that folder (through the same Full
-        // Disk Access check as a picked folder).
-        #[cfg(dev)]
         if tab == Tab::Space && !rest.is_empty() {
             crate::pages::space::scan_folder(std::path::PathBuf::from(format!("/{rest}")));
         }
-        #[cfg(not(dev))]
-        let _ = rest;
     } else {
         crate::tools_process::send(&format!("tab {path}"));
     }
@@ -281,6 +321,9 @@ pub fn is_open() -> bool {
 /// request came first.
 pub fn activate() {
     fn ask() {
+        if ui::unseen() {
+            return;
+        }
         let app = ui::app(util::mtm());
         app.activate();
         // A child process got no user input of its own, so the cooperative request
@@ -294,20 +337,21 @@ pub fn activate() {
     }
 }
 
-/// Open the window on a tab here (or bring it forward and switch).
+/// Open the window on a tool here (or bring it forward and switch).
 pub fn show_here(tab: Tab) {
     let mtm = util::mtm();
-    if let Some((w, tabs)) = STATE.with(|s| {
+    if let Some((w, table)) = STATE.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|s| (s.window.clone(), s.tabs.clone()))
+            .map(|s| (s.window.clone(), s.table.clone()))
     }) {
-        tabs.selectTabViewItemAtIndex(tab.index() as isize);
+        select(&table, tab);
+        page_shown(tab);
         activate();
-        w.makeKeyAndOrderFront(None);
+        ui::show_window(&w);
         return;
     }
-    let (w, h) = (820.0, 560.0);
+    let (w, h) = (1000.0, 620.0);
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -315,60 +359,72 @@ pub fn show_here(tab: Tab) {
             NSWindowStyleMask::Titled
                 | NSWindowStyleMask::Closable
                 | NSWindowStyleMask::Miniaturizable
-                | NSWindowStyleMask::Resizable,
+                | NSWindowStyleMask::Resizable
+                | NSWindowStyleMask::FullSizeContentView,
             NSBackingStoreType::Buffered,
             false,
         )
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&ns("Kipimo"));
-    window.setContentMinSize(NSSize::new(680.0, 440.0));
-    let tabs = NSTabView::initWithFrame(NSTabView::alloc(mtm), rect(0.0, 0.0, w, h));
-    tabs.setAutoresizingMask(
-        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
-    );
-    let content = rect(0.0, 0.0, w - 20.0, h - 44.0);
-    let mut pages = Vec::new();
-    for t in Tab::ALL {
-        let mut page = make_page(t);
-        let view = page.view(mtm, content);
-        let item = unsafe {
-            NSTabViewItem::initWithIdentifier(NSTabViewItem::alloc(), Some(&ns(t.key())))
-        };
-        item.setLabel(&ns(&t.title()));
-        item.setView(Some(&view));
-        tabs.addTabViewItem(&item);
-        pages.push((t, page));
-    }
+    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
+    window.setContentMinSize(NSSize::new(870.0, 480.0));
     let this = Delegate::alloc(mtm).set_ivars(());
     let delegate: Retained<Delegate> = unsafe { msg_send![super(this), init] };
-    window.setContentView(Some(&tabs));
+    let root = ui::flipped(mtm, rect(0.0, 0.0, w, h));
+    let (side, table) = sidebar(mtm, h, &delegate);
+    root.addSubview(&side);
+    let area = ui::flipped(mtm, rect(SIDEBAR_W, TITLE_H, w - SIDEBAR_W, h - TITLE_H));
+    widgets::stretch(&area);
+    root.addSubview(&area);
+    window.setContentView(Some(&root));
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    tabs.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-    window.setFrameAutosaveName(&ns("KipimoTools"));
-    if !window.setFrameUsingName(&ns("KipimoTools")) {
+    window.setFrameAutosaveName(&ns("KipimoToolsWindow"));
+    if !window.setFrameUsingName(&ns("KipimoToolsWindow")) {
         window.center();
     }
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             window: window.clone(),
-            tabs: tabs.clone(),
+            table: table.clone(),
+            area,
             _delegate: delegate,
-            pages,
+            pages: Vec::new(),
         })
     });
-    tabs.selectTabViewItemAtIndex(tab.index() as isize);
+    select(&table, tab);
     page_shown(tab);
     activate();
-    window.makeKeyAndOrderFront(None);
+    ui::show_window(&window);
 }
 
+fn select(table: &NSTableView, tab: Tab) {
+    if let Some(i) = SIDEBAR.iter().position(|l| *l == Line::Tool(tab)) {
+        table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(i), false);
+    }
+}
+
+/// Bring a tool's page to the front, building it the first time.
 fn page_shown(tab: Tab) {
     STATE.with(|s| {
-        if let Some(s) = s.borrow_mut().as_mut()
-            && let Some((_, p)) = s.pages.iter_mut().find(|(t, _)| *t == tab)
-        {
-            p.shown();
+        let mut s = s.borrow_mut();
+        let Some(s) = s.as_mut() else { return };
+        // Selecting a row reports back here too.
+        if s.pages.iter().any(|p| p.tab == tab && !p.view.isHidden()) {
+            return;
+        }
+        if !s.pages.iter().any(|p| p.tab == tab) {
+            let mut page = crate::pages::make(tab);
+            let view = page.view(MainThreadMarker::from(&*s.window), s.area.bounds());
+            s.area.addSubview(&view);
+            s.pages.push(Built { tab, page, view });
+        }
+        for p in &mut s.pages {
+            p.view.setHidden(p.tab != tab);
+            if p.tab == tab {
+                p.page.shown();
+            }
         }
     });
 }
@@ -405,8 +461,8 @@ pub fn close_here() {
 fn closed() {
     let st = STATE.with(|s| s.borrow_mut().take());
     if let Some(mut st) = st {
-        for (_, p) in st.pages.iter_mut() {
-            p.closed();
+        for p in st.pages.iter_mut() {
+            p.page.closed();
         }
         drop(st);
     }
@@ -424,10 +480,8 @@ mod tests {
             assert_eq!(Tab::from_key(t.key()), Some(t));
             assert_eq!(Tab::ALL[t.index()], t);
         }
-        assert_eq!(
-            Tab::ALL.map(|t| t.title()),
-            ["Clean up", "Uninstall", "Space", "Startup items", "Updates"]
-        );
+        let listed = |t| SIDEBAR.iter().filter(|l| **l == Line::Tool(t)).count();
+        assert!(Tab::ALL.iter().all(|t| listed(*t) == 1));
         assert_eq!(Tab::from_key("nope"), None);
     }
 }

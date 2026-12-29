@@ -9,13 +9,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kipimo_clean::{
-    Env, RunningApp, SigningInfo, SigningReader, StaticRunningApps, TrashError, Trasher,
-};
+use kipimo_clean::{Env, RunningApp, SigningInfo, SigningReader, StaticRunningApps};
+use kipimo_core::trash::FolderTrash;
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -247,47 +246,6 @@ pub fn iso(t: SystemTime) -> String {
         (rem % 3600) / 60,
         rem % 60
     )
-}
-
-/// A Trash that moves items into a folder of the fixture and records every call.
-pub struct FolderTrash {
-    pub dir: PathBuf,
-    pub moved: Mutex<Vec<PathBuf>>,
-}
-
-impl FolderTrash {
-    pub fn new(dir: PathBuf) -> FolderTrash {
-        fs::create_dir_all(&dir).unwrap();
-        FolderTrash {
-            dir,
-            moved: Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn moved(&self) -> Vec<PathBuf> {
-        self.moved.lock().unwrap().clone()
-    }
-}
-
-impl Trasher for FolderTrash {
-    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, TrashError> {
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dest = self.dir.join(format!(
-            "{n}-{}",
-            path.file_name().unwrap().to_string_lossy()
-        ));
-        match fs::rename(path, &dest) {
-            Ok(()) => {
-                self.moved.lock().unwrap().push(path.to_path_buf());
-                Ok(Some(dest))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                Err(TrashError::PermissionDenied(e.to_string()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(TrashError::NotFound),
-            Err(e) => Err(TrashError::Other(e.to_string())),
-        }
-    }
 }
 
 /// Signing information by bundle path.

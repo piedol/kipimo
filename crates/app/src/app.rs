@@ -49,7 +49,6 @@ pub fn launched(mtm: MainThreadMarker) {
     #[cfg(dev)]
     if crate::shots::folder().is_some() {
         build_status_item(mtm);
-        crate::insights::register_sources();
         crate::shots::run();
         return;
     }
@@ -60,9 +59,6 @@ pub fn launched(mtm: MainThreadMarker) {
         return;
     }
     crate::notify::install();
-    crate::pages::register();
-    crate::insights::register_sources();
-    crate::actions::register_custom("leftovers", crate::review_window::show);
     background::start();
     crate::update_ui::launched();
     util::main_after(3.0, crate::panel::warm_up);
@@ -159,17 +155,17 @@ fn set_icon(attention: bool, tip: &str) {
     button.setToolTip(Some(&ns(tip)));
 }
 
-/// What the recommendation sources can see right now.
+/// What the recommendations are made from, as last read.
 pub fn facts() -> Facts {
     let w = background::watch();
-    let s = settings::get();
     Facts {
         boot_free: w.boot_free,
         disk_low: w.disk_low(),
-        trash_bytes: background::trash_bytes(),
-        trash_over: w.trash_over(),
+        trash_bytes: background::startup_trash_bytes(),
         trash_unreadable: background::trash_denied(),
-        limits: Some(crate::attention::Limits::from(&s)),
+        drives: panel::other_drives(),
+        busy: crate::busy::current(),
+        ..crate::insights::facts()
     }
 }
 
@@ -178,18 +174,19 @@ pub fn recommendation() -> Option<Recommendation> {
 }
 
 pub fn disk_low() -> bool {
-    facts().disk_low
+    background::watch().disk_low()
 }
 
-/// Everything that needs attention, pending recommendation included.
-pub fn reasons() -> Vec<Reason> {
-    let rec = recommendation().filter(|r| r.nag);
-    background::watch().reasons(rec.as_ref().map(|r| r.title.as_str()))
+/// Everything that needs attention, the pending recommendation included.
+pub fn reasons(rec: Option<&Recommendation>) -> Vec<Reason> {
+    // A full startup disk has a reason of its own.
+    let rec = rec.filter(|r| r.nag && r.id != "disk");
+    background::watch().reasons(rec.map(|r| r.title.as_str()))
 }
 
 /// Recolour the menu-bar icon after any state change.
 pub fn refresh_attention() {
-    let reasons = reasons();
+    let reasons = reasons(recommendation().as_ref());
     let attention = !reasons.is_empty() && settings::get().tint_icon;
     let tip = if reasons.is_empty() {
         tr("Kipimo · your Mac is in good shape")
@@ -247,7 +244,7 @@ pub fn status_clicked() {
     };
     menu.addItem(&item(
         &tr("Open Kipimo"),
-        Command::OpenTools(tools_window::Tab::Clean),
+        Command::OpenTools(tools_window::Tab::Smart),
     ));
     menu.addItem(&item(&tr("Settings…"), Command::OpenSettings));
     menu.addItem(&crate::update_ui::menu_item(mtm));
@@ -311,7 +308,7 @@ pub fn open_url(host: &str, path: &str) {
     // tools commands there and leave the rest to the menu-bar app.
     if crate::tools_process::is_child() {
         match host {
-            "tools" => tools_window::show_path(if path.is_empty() { "clean" } else { path }),
+            "tools" => tools_window::show_path(if path.is_empty() { "smart" } else { path }),
             #[cfg(dev)]
             "demo" => crate::pages::demo(path),
             #[cfg(dev)]
@@ -325,12 +322,12 @@ pub fn open_url(host: &str, path: &str) {
         "settings" => {
             settings_window::show();
             #[cfg(dev)]
-            if let Ok(i) = path.parse::<isize>() {
+            if let Ok(i) = path.parse::<usize>() {
                 settings_window::select_tab(i);
             }
         }
         // Development builds also take `kipimo://tools/space/Applications` (scans /Applications).
-        "tools" => tools_window::show_path(if path.is_empty() { "clean" } else { path }),
+        "tools" => tools_window::show_path(if path.is_empty() { "smart" } else { path }),
         #[cfg(dev)]
         "close-panel" => panel::close(),
         #[cfg(dev)]
@@ -356,10 +353,15 @@ pub fn handle(cmd: Command) {
         Command::TogglePanel => panel::toggle(),
         Command::OpenTools(t) => crate::actions::run(crate::actions::Action::OpenTools(t)),
         Command::OpenSettings => crate::actions::run(crate::actions::Action::OpenSettings),
-        Command::OpenTrash => crate::actions::run(crate::actions::Action::OpenTrash),
+        Command::EmptyTrash => crate::actions::run(crate::actions::Action::EmptyTrash),
         Command::Recommendation => panel::recommendation_clicked(),
-        Command::SnoozeRecommendation => panel::snooze_recommendation(),
+        Command::LaterMenu => panel::later_menu(),
+        Command::HideRecommendation(rest) => panel::hide_recommendation(rest),
         Command::GearMenu => panel::gear_menu(),
+        Command::ShowDrive(i) => panel::show_drive(i as usize),
+        Command::MoreDrives => panel::more_drives(),
+        Command::DriveAction => panel::drive_action(),
+        Command::EjectDrive => panel::eject_drive(),
         Command::ToggleLogin => toggle_login_item(),
         Command::Update => crate::update_ui::menu_chosen(),
         Command::UpdateButton(b) => crate::update_ui::button(b),

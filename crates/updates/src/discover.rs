@@ -21,8 +21,8 @@ pub struct DiscoverOptions {
 
 impl Default for DiscoverOptions {
     fn default() -> Self {
-        let home = crate::fake_home().or_else(std::env::home_dir);
-        let root = crate::fake_root().unwrap_or_else(|| PathBuf::from("/"));
+        let home = kipimo_core::home_dir();
+        let root = kipimo_core::fake_root().unwrap_or_else(|| PathBuf::from("/"));
         let mut roots = vec![root.join("Applications")];
         if let Some(h) = &home {
             roots.push(h.join("Applications"));
@@ -109,10 +109,10 @@ fn read_dict(path: &Path) -> Option<plist::Dictionary> {
     Value::from_file(path).ok()?.into_dictionary()
 }
 
-/// A Sparkle feed address from the app's preferences. Sparkle reads `SUFeedURL` from user
-/// defaults before `Info.plist`. Read straight from the plist file rather than through
-/// CFPreferences, which would keep every app's preferences cached in Kipimo's memory.
-fn feed_from_defaults(home: &Path, bundle_id: &str) -> Option<String> {
+/// An app's preferences, where Sparkle looks for its settings before `Info.plist`. Read
+/// straight from the plist files rather than through CFPreferences, which would keep every
+/// app's preferences cached in Kipimo's memory.
+fn app_defaults(home: &Path, bundle_id: &str) -> Vec<plist::Dictionary> {
     let file = format!("{bundle_id}.plist");
     let candidates = [
         home.join("Library/Preferences").join(&file),
@@ -121,11 +121,30 @@ fn feed_from_defaults(home: &Path, bundle_id: &str) -> Option<String> {
             .join("Data/Library/Preferences")
             .join(&file),
     ];
-    candidates
-        .iter()
-        .filter_map(|p| read_dict(p))
-        .find_map(|d| plist_string(&d, "SUFeedURL"))
-        .filter(|u| crate::url::http_scheme(u).is_some())
+    candidates.iter().filter_map(|p| read_dict(p)).collect()
+}
+
+/// Whether an app with this source installs new versions without being asked.
+fn updates_itself(
+    source: &UpdateSource,
+    info: &plist::Dictionary,
+    defaults: &[plist::Dictionary],
+) -> bool {
+    match source {
+        UpdateSource::AppStore { .. } => {
+            read_dict(Path::new("/Library/Preferences/com.apple.commerce.plist"))
+                .and_then(|d| d.get("AutoUpdate")?.as_boolean())
+                .unwrap_or(false)
+        }
+        UpdateSource::Sparkle { .. } => defaults
+            .iter()
+            .chain([info])
+            .find_map(|d| d.get("SUAutomaticallyUpdate")?.as_boolean())
+            .unwrap_or(false),
+        // Both download in the background and install at the next restart of the app.
+        UpdateSource::ElectronUpdater { .. } | UpdateSource::VsCode { .. } => true,
+        UpdateSource::Unknown { .. } => false,
+    }
 }
 
 /// Reads one app bundle. Returns `None` for things that aren't readable app bundles.
@@ -148,6 +167,11 @@ pub fn read_app(path: &Path, home: Option<&Path>) -> Option<InstalledApp> {
         let info = read_dict(&inner.join("Info.plist")).unwrap_or_default();
         let from_store =
             path.join("Wrapper/iTunesMetadata.plist").exists() || inner.join("SC_Info").is_dir();
+        let source = if from_store {
+            UpdateSource::AppStore { ios_app: true }
+        } else {
+            UpdateSource::Unknown { updater: None }
+        };
         return Some(InstalledApp {
             name,
             path: path.to_path_buf(),
@@ -155,18 +179,24 @@ pub fn read_app(path: &Path, home: Option<&Path>) -> Option<InstalledApp> {
             version: plist_string(&info, "CFBundleShortVersionString"),
             build: plist_string(&info, "CFBundleVersion"),
             minimum_system_version: plist_string(&info, "LSMinimumSystemVersion"),
-            source: if from_store {
-                UpdateSource::AppStore { ios_app: true }
-            } else {
-                UpdateSource::Unknown { updater: None }
-            },
+            updates_itself: updates_itself(&source, &info, &[]),
+            source,
         });
     }
 
     let contents = path.join("Contents");
     let info = read_dict(&contents.join("Info.plist")).unwrap_or_default();
     let bundle_id = plist_string(&info, "CFBundleIdentifier");
-    let source = detect_source(path, &contents, &info, bundle_id.as_deref(), home);
+    let defaults = match (home, bundle_id.as_deref()) {
+        (Some(h), Some(id))
+            if info.contains_key("SUFeedURL")
+                || contents.join("Frameworks/Sparkle.framework").exists() =>
+        {
+            app_defaults(h, id)
+        }
+        _ => Vec::new(),
+    };
+    let source = detect_source(path, &contents, &info, bundle_id.as_deref(), &defaults);
     Some(InstalledApp {
         name,
         path: path.to_path_buf(),
@@ -174,6 +204,7 @@ pub fn read_app(path: &Path, home: Option<&Path>) -> Option<InstalledApp> {
         version: plist_string(&info, "CFBundleShortVersionString"),
         build: plist_string(&info, "CFBundleVersion"),
         minimum_system_version: plist_string(&info, "LSMinimumSystemVersion"),
+        updates_itself: updates_itself(&source, &info, &defaults),
         source,
     })
 }
@@ -183,7 +214,7 @@ fn detect_source(
     contents: &Path,
     info: &plist::Dictionary,
     bundle_id: Option<&str>,
-    home: Option<&Path>,
+    defaults: &[plist::Dictionary],
 ) -> UpdateSource {
     if contents.join("_MASReceipt/receipt").is_file() {
         return UpdateSource::AppStore { ios_app: false };
@@ -192,10 +223,10 @@ fn detect_source(
     let plist_feed =
         plist_string(info, "SUFeedURL").filter(|u| crate::url::http_scheme(u).is_some());
     if has_sparkle || plist_feed.is_some() {
-        let defaults_feed = match (home, bundle_id) {
-            (Some(h), Some(id)) => feed_from_defaults(h, id),
-            _ => None,
-        };
+        let defaults_feed = defaults
+            .iter()
+            .find_map(|d| plist_string(d, "SUFeedURL"))
+            .filter(|u| crate::url::http_scheme(u).is_some());
         if let Some(feed_url) = defaults_feed {
             return UpdateSource::Sparkle {
                 feed_url,

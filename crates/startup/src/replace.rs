@@ -1,5 +1,6 @@
-//! Download and Replace: swap an app whose signature broke for a fresh copy from its
-//! developer, after checking that the copy is intact and comes from the same developer.
+//! Swap an installed app for a copy its developer offers for download: a newer version, or a
+//! fresh copy of one whose signature broke. The copy must be intact and come from the same
+//! developer.
 //!
 //! Why not re-sign the broken app instead? Re-signing replaces the developer's signature
 //! with an ad-hoc one made on this Mac. That drops the developer's identity, which breaks
@@ -14,10 +15,12 @@
 //! 1. [`replaceable`]: the installed copy claims a Team ID (so there is something to match)
 //!    and its folder is writable without an administrator.
 //! 2. The caller downloads the archive into a [`WorkDir`] on the same volume as the app.
-//! 3. [`replace_from_zip`] checks every name in the archive (nothing may land outside the
-//!    work folder), unpacks it with `ditto`, finds the app with the same bundle identifier,
-//!    and validates its signature like `codesign --verify --deep --strict`. The new copy
-//!    must carry a valid Developer ID signature from the team the old copy claims.
+//! 3. [`replace_from_download`] unpacks the zip archive with `ditto`, once every name in it is
+//!    known to stay inside the work folder, or copies the app out of the disk image, mounted
+//!    read-only and out of sight. It finds the app with the same bundle identifier and
+//!    validates its signature like `codesign --verify --deep --strict`. The new copy must
+//!    carry a valid Developer ID signature from the team the old copy claims, and the caller
+//!    may still refuse it (an older version, an app that won't quit).
 //! 4. Only then does the old copy go to the Trash (Put Back restores it) and the new one
 //!    take its place. If that last rename fails, the old copy is moved back.
 //!
@@ -36,7 +39,7 @@ use objc2_foundation::{NSFileManager, NSSearchPathDirectory, NSSearchPathDomainM
 use crate::codesign::{Checker, Depth};
 use crate::model::{Signature, SignatureStatus, SignerKind};
 use crate::owner;
-use crate::trash::{SystemTrash, TrashFailure, Trasher};
+use kipimo_core::trash::{SystemTrash, TrashError, Trasher};
 
 /// What Kipimo knows about the installed copy before replacing it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,33 +228,52 @@ impl Drop for WorkDir {
     }
 }
 
-/// Unpacks `zip` (inside `work`), checks the app in it and swaps it for `old`. See the module
-/// documentation for the steps. Call [`replaceable`] first; this checks again anyway.
-pub fn replace_from_zip(old: &Path, zip: &Path, work: &WorkDir) -> Result<Replaced, ReplaceError> {
+/// Takes the app out of `download` (a zip archive or disk image inside `work`), checks it and
+/// swaps it for `old`. `accept` has the last word on the checked copy, right before the swap.
+/// See the module documentation for the steps. Call [`replaceable`] first; this checks again anyway.
+pub fn replace_from_download(
+    old: &Path,
+    download: &Path,
+    work: &WorkDir,
+    accept: &dyn Fn(&Path) -> Result<(), ReplaceError>,
+) -> Result<Replaced, ReplaceError> {
     let checker = Checker::new();
-    let check = |p: &Path, d: Depth| checker.check(p, d);
-    replace_with(old, zip, work.path(), &check, &SystemTrash, &|a, b| {
-        std::fs::rename(a, b)
-    })
+    let steps = Steps {
+        check: &|p, d| checker.check(p, d),
+        accept,
+        trash: &SystemTrash,
+        rename: &|a, b| std::fs::rename(a, b),
+    };
+    replace_with(old, download, work.path(), &steps)
 }
 
-type Check<'a> = dyn Fn(&Path, Depth) -> Signature + 'a;
 type Rename<'a> = dyn Fn(&Path, &Path) -> std::io::Result<()> + 'a;
 
-pub(crate) fn replace_with(
+/// What a replacement does outside its work folder, so that tests can stand in for it.
+struct Steps<'a> {
+    check: &'a dyn Fn(&Path, Depth) -> Signature,
+    accept: &'a dyn Fn(&Path) -> Result<(), ReplaceError>,
+    trash: &'a dyn Trasher,
+    rename: &'a Rename<'a>,
+}
+
+fn replace_with(
     old: &Path,
-    zip: &Path,
+    download: &Path,
     work: &Path,
-    check: &Check<'_>,
-    trash: &dyn Trasher,
-    rename: &Rename<'_>,
+    steps: &Steps<'_>,
 ) -> Result<Replaced, ReplaceError> {
-    let installed = installed_copy(old, &check(old, Depth::QUICK))?;
-    zip_names_are_safe(zip).map_err(ReplaceError::BadDownload)?;
-    let unpacked = work.join("unpacked");
-    unpack(zip, &unpacked).map_err(ReplaceError::BadDownload)?;
-    let new = find_app(&unpacked, installed.bundle_id.as_deref())?;
-    let signature = check(&new, Depth::FULL);
+    let installed = installed_copy(old, &(steps.check)(old, Depth::QUICK))?;
+    let id = installed.bundle_id.as_deref();
+    let new = if is_disk_image(download).map_err(ReplaceError::BadDownload)? {
+        copy_from_image(download, work, id)?
+    } else {
+        zip_names_are_safe(download).map_err(ReplaceError::BadDownload)?;
+        let unpacked = work.join("unpacked");
+        ditto(&["-x", "-k"], download, &unpacked).map_err(ReplaceError::BadDownload)?;
+        find_app(&unpacked, id)?
+    };
+    let signature = (steps.check)(&new, Depth::FULL);
     let (new_id, _) = owner::bundle_info(&new);
     check_replacement(&installed, &signature, new_id.as_deref())
         .map_err(ReplaceError::Untrusted)?;
@@ -267,7 +289,8 @@ pub(crate) fn replace_with(
         });
     }
     let version = owner::bundle_version(&new);
-    let old_in_trash = swap(old, &new, trash, rename)?;
+    (steps.accept)(&new)?;
+    let old_in_trash = swap(old, &new, steps.trash, steps.rename)?;
     Ok(Replaced {
         app: old.to_path_buf(),
         old_in_trash,
@@ -285,12 +308,12 @@ fn swap(
 ) -> Result<Option<PathBuf>, ReplaceError> {
     let trashed = match trash.trash(old) {
         Ok(p) => p,
-        Err(TrashFailure::Denied(m)) => {
+        Err(TrashError::PermissionDenied(m)) => {
             return Err(ReplaceError::Blocked(format!(
                 "macOS didn't let Kipimo move the old copy to the Trash ({m})"
             )));
         }
-        Err(TrashFailure::Other(m)) => {
+        Err(m) => {
             return Err(ReplaceError::Failed {
                 error: format!("couldn't move the old copy to the Trash: {m}"),
                 old_in_trash: None,
@@ -308,20 +331,21 @@ fn swap(
     Ok(trashed)
 }
 
-/// Unpacks with `/usr/bin/ditto -x -k`. ditto is macOS's own archiver (Finder's Compress and
-/// Archive Utility use the same code) and restores the symlinks, extended attributes and
-/// resource forks an app's signature covers; a generic unzip loses some of them and would
-/// break the very signature checked next. No framework API unpacks a zip archive, so this
-/// built-in command is the last resort. It runs without a shell, on paths Kipimo made.
-fn unpack(zip: &Path, dest: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let out = Command::new("/usr/bin/ditto")
-        .arg("-x")
-        .arg("-k")
-        .arg(zip)
-        .arg(dest)
+/// Unpacks an archive (`-x -k`) or copies an app with `/usr/bin/ditto`, macOS's own archiver
+/// (Finder's Compress and Archive Utility use the same code). It keeps the symlinks, extended
+/// attributes and resource forks an app's signature covers; a generic unzip loses some of them
+/// and would break the very signature checked next. No framework API unpacks a zip archive, so
+/// this built-in command is the last resort.
+fn ditto(options: &[&str], from: &Path, to: &Path) -> Result<(), String> {
+    let mut command = Command::new("/usr/bin/ditto");
+    run(command.args(options).arg(from).arg(to)).map(drop)
+}
+
+/// Runs a built-in command without a shell, on paths Kipimo made, and returns what it prints.
+fn run(command: &mut Command) -> Result<Vec<u8>, String> {
+    let out = command
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| format!("couldn't unpack the download: {e}"))?;
@@ -336,10 +360,64 @@ fn unpack(zip: &Path, dest: &Path) -> Result<(), String> {
             }
         ));
     }
-    Ok(())
+    Ok(out.stdout)
 }
 
-/// The app in the unpacked archive with `bundle_id` (or the only app, when the old copy has
+/// Whether the file is a disk image, by the "koly" block they end with.
+fn is_disk_image(file: &Path) -> Result<bool, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(file).map_err(|e| e.to_string())?;
+    let mut magic = [0; 4];
+    Ok(
+        f.seek(SeekFrom::End(-512)).is_ok()
+            && f.read_exact(&mut magic).is_ok()
+            && &magic == b"koly",
+    )
+}
+
+/// Copies the app out of a disk image. One that shows a license first doesn't mount: agreeing
+/// to it is the user's to do.
+fn copy_from_image(
+    image: &Path,
+    work: &Path,
+    bundle_id: Option<&str>,
+) -> Result<PathBuf, ReplaceError> {
+    /// Unmounts the image, whichever way the copy ends.
+    struct Mounted(PathBuf);
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let mut command = Command::new("/usr/bin/hdiutil");
+            let _ = run(command.args(["detach", "-force"]).arg(&self.0));
+        }
+    }
+    // macOS picks the place: it refuses one inside a folder of a drive that ignores ownership,
+    // as external drives do.
+    let mut attach = Command::new("/usr/bin/hdiutil");
+    attach.args(["attach", "-readonly", "-nobrowse", "-noautoopen", "-plist"]);
+    let answer = run(attach.arg(image)).map_err(ReplaceError::BadDownload)?;
+    let mount =
+        Mounted(mount_point(&answer).ok_or_else(|| {
+            ReplaceError::BadDownload("the download couldn't be unpacked".into())
+        })?);
+    let app = find_app(&mount.0, bundle_id)?;
+    let copy = work
+        .join("unpacked")
+        .join(app.file_name().unwrap_or_default());
+    ditto(&[], &app, &copy).map_err(ReplaceError::BadDownload)?;
+    Ok(copy)
+}
+
+/// Where `hdiutil attach -plist` says the image's volume is.
+fn mount_point(answer: &[u8]) -> Option<PathBuf> {
+    let answer: plist::Value = plist::from_bytes(answer).ok()?;
+    let volumes = answer.as_dictionary()?.get("system-entities")?.as_array()?;
+    let mut mounts = volumes
+        .iter()
+        .filter_map(|v| v.as_dictionary()?.get("mount-point"));
+    mounts.next()?.as_string().map(PathBuf::from)
+}
+
+/// The app in the unpacked archive or mounted image with `bundle_id` (or the only app, when the old copy has
 /// no bundle identifier). Looks at the top level and one folder down.
 fn find_app(dir: &Path, bundle_id: Option<&str>) -> Result<PathBuf, ReplaceError> {
     let is_app = |p: &Path| {
@@ -417,7 +495,7 @@ struct ZipEntry {
 
 fn zip_entries(zip: &Path) -> Result<Vec<ZipEntry>, String> {
     use std::io::{Read, Seek, SeekFrom};
-    const NOT_ZIP: &str = "the download isn't a zip archive";
+    const NOT_ZIP: &str = "the download is neither a zip archive nor a disk image";
     let mut f = std::fs::File::open(zip).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     if len < 22 {
@@ -505,7 +583,7 @@ fn zip_entries(zip: &Path) -> Result<Vec<ZipEntry>, String> {
 mod tests {
     use super::*;
     use crate::testutil::{TempDir, adhoc_app, compiler};
-    use crate::trash::fake::FolderTrash;
+    use kipimo_core::trash::FolderTrash;
 
     /// A stored (uncompressed) zip with the given entries; `link` entries are symlinks.
     fn write_zip(path: &Path, entries: &[(&str, &[u8], bool)]) {
@@ -596,6 +674,19 @@ mod tests {
         std::fs::rename(a, b)
     }
 
+    fn steps<'a>(
+        check: &'a dyn Fn(&Path, Depth) -> Signature,
+        trash: &'a dyn Trasher,
+        rename: &'a Rename<'a>,
+    ) -> Steps<'a> {
+        Steps {
+            check,
+            accept: &|_| Ok(()),
+            trash,
+            rename,
+        }
+    }
+
     struct Fixture {
         _tmp: TempDir,
         old: PathBuf,
@@ -644,7 +735,7 @@ mod tests {
         let team = |_: &Path| "TEAM123456";
         let check = as_team(&checker, &team);
         assert!(!checker.check(&f.old, Depth::FULL).is_valid());
-        let r = replace_with(&f.old, &f.zip, &f.work, &check, &f.trash, &mv).unwrap();
+        let r = replace_with(&f.old, &f.zip, &f.work, &steps(&check, &f.trash, &mv)).unwrap();
         assert_eq!(r.app, f.old);
         // The new copy is in place and intact; the old one is in the Trash.
         assert!(checker.check(&f.old, Depth::FULL).is_valid());
@@ -652,10 +743,7 @@ mod tests {
         let trashed = r.old_in_trash.unwrap();
         assert!(trashed.join("Contents/MacOS/Thing").exists());
         assert!(!trashed.join("Contents/Resources/data.json").exists());
-        assert_eq!(
-            f.trash.moved.borrow().as_slice(),
-            std::slice::from_ref(&f.old)
-        );
+        assert_eq!(f.trash.moved().as_slice(), std::slice::from_ref(&f.old));
     }
 
     #[test]
@@ -673,13 +761,11 @@ mod tests {
             &f.old,
             &f.zip,
             &f.work,
-            &as_team(&checker, &team),
-            &f.trash,
-            &mv,
+            &steps(&as_team(&checker, &team), &f.trash, &mv),
         )
         .unwrap_err();
         assert!(matches!(err, ReplaceError::Untrusted(_)), "{err:?}");
-        assert!(f.trash.moved.borrow().is_empty());
+        assert!(f.trash.moved().is_empty());
         assert!(f.old.join("Contents/MacOS/Thing").exists());
 
         // Signed by another team.
@@ -696,9 +782,7 @@ mod tests {
             &f.old,
             &f.zip,
             &f.work,
-            &as_team(&checker, &team),
-            &f.trash,
-            &mv,
+            &steps(&as_team(&checker, &team), &f.trash, &mv),
         )
         .unwrap_err();
         assert_eq!(
@@ -707,14 +791,49 @@ mod tests {
                 "the downloaded copy is signed by team OTHER98765, not TEAM123456 like the installed one".into()
             )
         );
-        assert!(f.trash.moved.borrow().is_empty());
+        assert!(f.trash.moved().is_empty());
 
         // Ad-hoc signed (the real classification): no team, so nothing to match.
         let real = |p: &Path, d: Depth| checker.check(p, d);
-        let err = replace_with(&f.old, &f.zip, &f.work, &real, &f.trash, &mv).unwrap_err();
+        let err = replace_with(&f.old, &f.zip, &f.work, &steps(&real, &f.trash, &mv)).unwrap_err();
         assert!(matches!(err, ReplaceError::NotReplaceable(_)), "{err:?}");
-        assert!(f.trash.moved.borrow().is_empty());
+        assert!(f.trash.moved().is_empty());
         assert!(f.old.exists());
+    }
+
+    #[test]
+    fn takes_the_app_out_of_a_disk_image() {
+        let Some(cc) = compiler() else {
+            eprintln!("skipping: no C compiler");
+            return;
+        };
+        let f = fixture(&cc, "replace-image", false);
+        let build = f.work.parent().unwrap().join("build");
+        // As developers ship it: beside a link to the Applications folder.
+        std::os::unix::fs::symlink("/Applications", build.join("Applications")).unwrap();
+        let image = f.work.join("download");
+        let mut create = Command::new("/usr/bin/hdiutil");
+        create.args(["create", "-quiet", "-ov", "-format", "UDZO", "-srcfolder"]);
+        let dmg = f.work.join("Thing.dmg");
+        run(create.arg(&build).arg(&dmg)).unwrap();
+        std::fs::rename(&dmg, &image).unwrap();
+        let checker = Checker::new();
+        let team = |_: &Path| "TEAM123456";
+        let check = as_team(&checker, &team);
+
+        let mut older = steps(&check, &f.trash, &mv);
+        older.accept = &|_| Err(ReplaceError::BadDownload("too old".into()));
+        let err = replace_with(&f.old, &image, &f.work, &older).unwrap_err();
+        assert_eq!(err, ReplaceError::BadDownload("too old".into()));
+        assert!(f.trash.moved().is_empty());
+
+        std::fs::remove_dir_all(f.work.join("unpacked")).unwrap();
+        replace_with(&f.old, &image, &f.work, &steps(&check, &f.trash, &mv)).unwrap();
+        assert!(checker.check(&f.old, Depth::FULL).is_valid());
+        assert!(f.old.join("Contents/Resources/fresh.txt").exists());
+        let images = run(Command::new("/usr/bin/hdiutil").arg("info")).unwrap();
+        let images = String::from_utf8_lossy(&images);
+        assert!(!images.contains(image.to_str().unwrap()), "still mounted");
     }
 
     #[test]
@@ -735,9 +854,7 @@ mod tests {
             &f.old,
             &zip,
             &f.work,
-            &as_team(&checker, &team),
-            &f.trash,
-            &mv,
+            &steps(&as_team(&checker, &team), &f.trash, &mv),
         )
         .unwrap_err();
         assert!(matches!(err, ReplaceError::BadDownload(_)), "{err:?}");
@@ -748,16 +865,16 @@ mod tests {
             &f.old,
             &junk,
             &f.work,
-            &as_team(&checker, &team),
-            &f.trash,
-            &mv,
+            &steps(&as_team(&checker, &team), &f.trash, &mv),
         )
         .unwrap_err();
         assert_eq!(
             err,
-            ReplaceError::BadDownload("the download isn't a zip archive".into())
+            ReplaceError::BadDownload(
+                "the download is neither a zip archive nor a disk image".into()
+            )
         );
-        assert!(f.trash.moved.borrow().is_empty());
+        assert!(f.trash.moved().is_empty());
     }
 
     #[test]
@@ -768,8 +885,8 @@ mod tests {
         };
         struct Refuse;
         impl Trasher for Refuse {
-            fn trash(&self, _: &Path) -> Result<Option<PathBuf>, TrashFailure> {
-                Err(TrashFailure::Denied("not permitted".into()))
+            fn trash(&self, _: &Path) -> Result<Option<PathBuf>, TrashError> {
+                Err(TrashError::PermissionDenied("not permitted".into()))
             }
         }
         let checker = Checker::new();
@@ -779,9 +896,7 @@ mod tests {
             &f.old,
             &f.zip,
             &f.work,
-            &as_team(&checker, &team),
-            &Refuse,
-            &mv,
+            &steps(&as_team(&checker, &team), &Refuse, &mv),
         )
         .unwrap_err();
         assert!(matches!(err, ReplaceError::Blocked(_)), "{err:?}");
@@ -802,9 +917,7 @@ mod tests {
             &f.old,
             &f.zip,
             &f.work,
-            &as_team(&checker, &team),
-            &f.trash,
-            &flaky,
+            &steps(&as_team(&checker, &team), &f.trash, &flaky),
         )
         .unwrap_err();
         assert_eq!(

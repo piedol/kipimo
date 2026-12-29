@@ -307,7 +307,7 @@ impl StartupItem {
 /// Where the Background Task Management records came from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BtmSource {
-    /// Read from the on-disk database (needs Full Disk Access, not root).
+    /// Read from the on-disk database in this folder (needs Full Disk Access, not root).
     Database(PathBuf),
     /// The database couldn't be read or parsed, so the records came from
     /// `/usr/bin/sfltool dumpbtm`, which the user chose (it asks for a password).

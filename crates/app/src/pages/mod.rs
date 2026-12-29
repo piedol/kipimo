@@ -1,46 +1,63 @@
-//! The tools window's pages, one per engine. Each registers with
-//! [`crate::tools_window::register`] at launch, is built when the window opens
-//! and is dropped (scans cancelled, results freed) when it closes.
+//! The tools window's pages, one per tool. Each is built when its tool is first picked and
+//! dropped (scans cancelled, results freed) when the window closes.
 
 pub mod clean;
+pub mod clutter;
+pub mod maintenance;
+pub mod privacy;
+pub mod smart;
 pub mod space;
 pub mod startup;
 pub mod uninstall;
 pub mod updates;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use kipimo_clean::{ItemOutcome, ItemResult, SkipReason};
+use kipimo_clean::{Env, ItemOutcome, ItemResult, SkipReason};
 
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trn};
 use crate::list::{Badge, Icon, Row};
-use crate::tools_window::{self, Tab};
+use crate::tools_window::{Tab, ToolPage};
 use crate::widgets::Tint;
 use crate::{format, page};
 
-/// Register every page. Called once at launch.
-pub fn register() {
-    tools_window::register(Tab::Clean, || Box::new(clean::Page));
-    tools_window::register(Tab::Uninstall, || Box::new(uninstall::Page));
-    tools_window::register(Tab::Space, || Box::new(space::Page));
-    tools_window::register(Tab::Startup, || Box::new(startup::Page));
-    tools_window::register(Tab::Updates, || Box::new(updates::Page));
+/// A tool's page.
+pub fn make(tab: Tab) -> Box<dyn ToolPage> {
+    match tab {
+        Tab::Smart => Box::new(smart::Page),
+        Tab::Clean => Box::new(clean::Page),
+        Tab::Clutter => Box::new(clutter::Page),
+        Tab::Uninstall => Box::new(uninstall::Page),
+        Tab::Space => Box::new(space::Page),
+        Tab::Startup => Box::new(startup::Page),
+        Tab::Maintenance => Box::new(maintenance::Page),
+        Tab::Privacy => Box::new(privacy::Page),
+        Tab::Updates => Box::new(updates::Page),
+    }
 }
 
 /// `kipimo://demo/<page>/<arg>` (development builds only): drive a page the way a
-/// click would, for screenshots and checks without touching other apps. Read-only
-/// actions only.
+/// click would, for screenshots and checks without touching other apps. `click=<title>`
+/// presses the page's button of that name.
 #[cfg(dev)]
 pub fn demo(path: &str) {
     let (page, arg) = path.split_once('/').unwrap_or((path, ""));
+    if let Some(title) = arg.strip_prefix("click=") {
+        return crate::shots::click(title);
+    }
     match page {
+        "smart" => smart::demo(arg),
         "clean" => clean::demo(arg),
+        "clutter" => clutter::demo(arg),
         "uninstall" => uninstall::demo(arg),
         "space" => space::demo(arg),
         "startup" => startup::demo(arg),
+        "maintenance" => maintenance::demo(arg),
+        "privacy" => privacy::demo(arg),
         "updates" => updates::demo(arg),
         // `review/<path of an app in a Trash folder>`: the leftovers review (read-only until confirmed).
-        "review" => crate::review_window::show_bundle(std::path::PathBuf::from(format!("/{arg}"))),
+        "review" => crate::review_window::show_bundle(PathBuf::from(format!("/{arg}"))),
         // `review-id/<bundle id>`: the review for an app that's no longer in the Trash.
         "review-id" => crate::review_window::show_id(&format!("{arg}\t{arg}")),
         _ => {}
@@ -49,10 +66,32 @@ pub fn demo(path: &str) {
 
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
+/// The Mac as the cleaning engine sees it.
+pub fn env() -> Result<Env, String> {
+    Env::current_user().map_err(|e| crate::engine_text::text(&e.to_string()))
+}
+
 /// A fresh number for a page instance or a job, so results that arrive after
 /// the page closed (or after a newer scan started) are dropped.
 pub fn next_generation() -> u64 {
     GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Asks before quitting apps (names and bundles) to get at what they have in use.
+fn confirm_quit(apps: &[(String, PathBuf)]) -> bool {
+    let names: Vec<&str> = apps.iter().map(|(name, _)| name.as_str()).collect();
+    let (title, list) = match names[..] {
+        [] => return false,
+        [name] => (trf("Quit {app}?", &[("app", name)]), String::new()),
+        _ => (
+            trn(names.len() as u64, "Quit {n} app?", "Quit {n} apps?"),
+            format!("{}\n\n", names.join(", ")),
+        ),
+    };
+    let detail = tr(
+        "Kipimo then scans again and offers what was in use. An app with unsaved work asks you about it first.",
+    );
+    page::confirm(&title, &format!("{list}{detail}"), &tr("Quit"))
 }
 
 /// Why an engine left something alone, in a few words.
@@ -61,6 +100,7 @@ pub fn skip_text(r: &SkipReason) -> String {
         SkipReason::InUse { app } => trf("In use by {app}", &[("app", app)]),
         SkipReason::Essential => tr("macOS relies on it"),
         SkipReason::KeepsData => tr("Holds more than a cache"),
+        SkipReason::Excluded => tr("You chose never to clean it"),
         SkipReason::Own => tr("Kipimo's own"),
         SkipReason::Recent => tr("Recent, kept"),
         SkipReason::Newest => tr("Newest copy, kept"),

@@ -15,10 +15,12 @@
 //! |---|---|---|
 //! | [`cpu`] | Total and per-core load | `CpuSampler::new()`, `.sample() -> Option<CpuLoad>` |
 //! | [`cpu`] | Busiest processes | `ProcessSampler::new()`, `.top(3) -> Vec<ProcessCpu>` |
+//! | [`cpu`] | Processes that have kept a core busy for long | `LongRunners::new()`, `.update(skip) -> Vec<(pid, Duration)>` |
+//! | [`backup`] | Time Machine's last backup | `last_backup() -> Option<i64>` |
 //! | [`memory`] | Pressure %, used / app / wired / compressed / cached / swap | `memory() -> Option<Memory>`, `pressure_level()` |
 //! | [`memory`] | Pressure changes, event-driven | `PressureWatcher::start(&queue, \|level\| …)` (stops on drop) |
-//! | [`disk`] | Volumes with free and purgeable space | `volumes()`, `boot_volume()`, `boot_free_bytes()` |
-//! | [`disk`] | Trash size (needs Full Disk Access) | `trash_size() -> Result<TrashSize, TrashError>`, `trash_modified()`, `tree_size(path, cancel)` |
+//! | [`disk`] | Volumes with free and purgeable space | `boot_volume()`, `other_drives()`, `volumes()`, `boot_free_bytes()` |
+//! | [`disk`] | Trash size (needs Full Disk Access) | `trash_size() -> Result<TrashSize, TrashError>`, `trash_stamp()`, `tree_size(path, cancel)` |
 //! | [`net`] | Upload and download rates | `NetSampler::new()`, `.sample() -> Option<NetRates>` |
 //! | [`power`] | Internal battery | `battery() -> Option<Battery>` |
 //! | [`power`] | Whole-Mac power draw (W) | `system_power_watts(Option<&Smc>)` |
@@ -43,11 +45,10 @@
 //! All result types derive `serde::Serialize`; sizes are bytes, rates are
 //! bytes per second, power is watts, temperature is °C.
 
-use std::path::PathBuf;
-
 mod cf;
 mod iokit;
 
+pub mod backup;
 pub mod bluetooth;
 pub mod cpu;
 pub mod disk;
@@ -181,27 +182,5 @@ pub fn snapshot(monitor: &mut Monitor) -> Snapshot {
         trash: disk::trash_size(),
         bluetooth: bluetooth::devices(),
         live: monitor.sample(),
-    }
-}
-
-/// Development builds only: `KIPIMO_FAKE_HOME` / `KIPIMO_FAKE_ROOT` stand in for the home
-/// folder and `/`, so the app can be exercised on a synthetic Mac (a throwaway disk image).
-/// Release builds ignore them.
-pub fn fake_home() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_HOME")
-}
-
-/// See [`fake_home`].
-pub fn fake_root() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_ROOT")
-}
-
-fn dev_var(name: &str) -> Option<PathBuf> {
-    if cfg!(debug_assertions) {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    } else {
-        None
     }
 }

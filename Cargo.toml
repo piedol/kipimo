@@ -1,15 +1,16 @@
 [workspace]
-members = ["crates/app", "crates/sys", "crates/clean", "crates/space", "crates/startup", "crates/updates"]
+members = ["crates/app", "crates/core", "crates/sys", "crates/clean", "crates/space", "crates/startup", "crates/updates"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.5"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.98"
 license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
+kipimo-core = { path = "crates/core" }
 kipimo-sys = { path = "crates/sys" }
 kipimo-clean = { path = "crates/clean" }
 kipimo-space = { path = "crates/space" }
@@ -22,6 +23,8 @@ libc = "0.2"
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-image-io = "0.3.2"
 objc2-security = "0.3.2"
 objc2-app-kit = "0.3.2"
 objc2-quartz-core = "0.3.2"

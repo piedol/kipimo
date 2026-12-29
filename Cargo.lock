@@ -152,11 +152,12 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "kipimo"
-version = "0.2.5"
+version = "0.5.0"
 dependencies = [
  "block2",
  "dispatch2",
  "kipimo-clean",
+ "kipimo-core",
  "kipimo-space",
  "kipimo-startup",
  "kipimo-sys",
@@ -175,8 +176,9 @@ dependencies = [
 
 [[package]]
 name = "kipimo-clean"
-version = "0.2.5"
+version = "0.5.0"
 dependencies = [
+ "kipimo-core",
  "libc",
  "objc2",
  "objc2-foundation",
@@ -185,20 +187,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "kipimo-space"
-version = "0.2.5"
+name = "kipimo-core"
+version = "0.5.0"
 dependencies = [
  "libc",
  "objc2",
  "objc2-foundation",
+]
+
+[[package]]
+name = "kipimo-space"
+version = "0.5.0"
+dependencies = [
+ "kipimo-core",
+ "libc",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-image-io",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "kipimo-startup"
-version = "0.2.5"
+version = "0.5.0"
 dependencies = [
+ "kipimo-core",
  "libc",
  "objc2",
  "objc2-core-foundation",
@@ -212,22 +228,25 @@ dependencies = [
 
 [[package]]
 name = "kipimo-sys"
-version = "0.2.5"
+version = "0.5.0"
 dependencies = [
  "block2",
  "dispatch2",
+ "kipimo-core",
  "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
+ "plist",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "kipimo-updates"
-version = "0.2.5"
+version = "0.5.0"
 dependencies = [
+ "kipimo-core",
  "libc",
  "log",
  "objc2",
@@ -345,10 +364,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
  "bitflags",
+ "block2",
  "dispatch2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-io-surface",
+ "objc2-metal",
 ]
 
 [[package]]
@@ -413,6 +435,18 @@ dependencies = [
  "libc",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-image-io"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32b0446e98cf4a784cc7a0177715ff317eeaa8463841c616cfc78aa4f953c4ea"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
 ]
 
 [[package]]

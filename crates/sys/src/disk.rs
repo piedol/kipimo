@@ -1,27 +1,26 @@
 //! Mounted volumes with their free space (including what macOS can purge), and
 //! the size of the Trash.
 
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_core_foundation::{CFDictionary, CFRetained, CFType};
 use objc2_foundation::{
-    NSArray, NSFileManager, NSNumber, NSString, NSURL, NSURLResourceKey,
+    NSArray, NSNumber, NSString, NSURL, NSURLResourceKey,
     NSURLVolumeAvailableCapacityForImportantUsageKey, NSURLVolumeAvailableCapacityKey,
-    NSURLVolumeIsBrowsableKey, NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey,
-    NSURLVolumeIsLocalKey, NSURLVolumeIsRemovableKey, NSURLVolumeIsRootFileSystemKey,
+    NSURLVolumeIsEjectableKey, NSURLVolumeIsInternalKey, NSURLVolumeIsRemovableKey,
     NSURLVolumeLocalizedFormatDescriptionKey, NSURLVolumeNameKey, NSURLVolumeTotalCapacityKey,
-    NSVolumeEnumerationOptions,
 };
 use serde::Serialize;
 
+use kipimo_core::{empty, files::Volume as Mount};
+
 use crate::cf::{self, Dict};
+use crate::iokit::IoObject;
 
 #[link(name = "DiskArbitration", kind = "framework")]
 unsafe extern "C" {
@@ -32,6 +31,7 @@ unsafe extern "C" {
         path: *const c_void,
     ) -> *const c_void;
     fn DADiskCopyDescription(disk: *const c_void) -> *const c_void;
+    fn DADiskCopyIOMedia(disk: *const c_void) -> u32;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -64,6 +64,9 @@ pub struct Volume {
     pub is_root: bool,
     pub is_ejectable: bool,
     pub is_removable: bool,
+    /// Whether little free space is worth mentioning: not on a Time Machine disk, which fills by
+    /// design, nor on one that can't be written to.
+    pub can_run_out: bool,
 }
 
 impl Volume {
@@ -79,11 +82,8 @@ struct Keys {
     available: &'static NSURLResourceKey,
     important: &'static NSURLResourceKey,
     internal: &'static NSURLResourceKey,
-    local: &'static NSURLResourceKey,
     removable: &'static NSURLResourceKey,
     ejectable: &'static NSURLResourceKey,
-    root: &'static NSURLResourceKey,
-    browsable: &'static NSURLResourceKey,
     format: &'static NSURLResourceKey,
 }
 
@@ -97,11 +97,8 @@ impl Keys {
                 available: NSURLVolumeAvailableCapacityKey,
                 important: NSURLVolumeAvailableCapacityForImportantUsageKey,
                 internal: NSURLVolumeIsInternalKey,
-                local: NSURLVolumeIsLocalKey,
                 removable: NSURLVolumeIsRemovableKey,
                 ejectable: NSURLVolumeIsEjectableKey,
-                root: NSURLVolumeIsRootFileSystemKey,
-                browsable: NSURLVolumeIsBrowsableKey,
                 format: NSURLVolumeLocalizedFormatDescriptionKey,
             }
         }
@@ -114,11 +111,8 @@ impl Keys {
             self.available,
             self.important,
             self.internal,
-            self.local,
             self.removable,
             self.ejectable,
-            self.root,
-            self.browsable,
             self.format,
         ])
     }
@@ -150,8 +144,9 @@ impl Values {
     }
 }
 
-/// DiskArbitration's description of the disk behind a mounted volume.
-fn disk_description(session: *const c_void, url: &NSURL) -> Option<Dict> {
+/// DiskArbitration's description of the disk behind a mounted volume, and the roles APFS gave
+/// the volume ("Data", "Backup", …; none for most drives).
+fn disk_description(session: *const c_void, url: &NSURL) -> Option<(Dict, Vec<String>)> {
     if session.is_null() {
         return None;
     }
@@ -164,8 +159,13 @@ fn disk_description(session: *const c_void, url: &NSURL) -> Option<Dict> {
             url_ptr.cast(),
         ))
     }?;
-    // SAFETY: `disk` is a valid DADisk; the description is +1 or null.
-    unsafe { cf::owned::<CFDictionary>(DADiskCopyDescription(cf::ptr(&*disk))) }.map(Dict)
+    // SAFETY: `disk` is a valid DADisk; the media object is ours to release, or 0.
+    let media = IoObject(unsafe { DADiskCopyIOMedia(cf::ptr(&*disk)) });
+    let roles = media.array("Role");
+    let roles = roles.iter().filter_map(|r| cf::string(r)).collect();
+    // SAFETY: as above; the description is +1 or null.
+    let desc = unsafe { cf::owned::<CFDictionary>(DADiskCopyDescription(cf::ptr(&*disk))) };
+    Some((Dict(desc?), roles))
 }
 
 /// Classify a volume. Pure, so it can be tested without real disks.
@@ -187,72 +187,80 @@ pub(crate) fn classify(
     }
 }
 
-/// Every user-visible mounted volume (hidden system volumes such as Preboot and VM are skipped).
-pub fn volumes() -> Vec<Volume> {
-    let fm = NSFileManager::defaultManager();
+/// Reads one mounted volume.
+fn read_volume(mount: &Mount, session: *const c_void) -> Option<Volume> {
+    let (path, local) = (mount.mount_point.as_path(), mount.local);
     let k = Keys::get();
-    let keys = k.array();
-    let Some(urls) = fm.mountedVolumeURLsIncludingResourceValuesForKeys_options(
-        Some(&keys),
-        NSVolumeEnumerationOptions::SkipHiddenVolumes,
-    ) else {
-        return Vec::new();
-    };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?));
+    let v = Values(url.resourceValuesForKeys_error(&k.array()).ok()?);
+    let (desc, roles) = local
+        .then(|| disk_description(session, &url))
+        .flatten()
+        .unzip();
+    // Time Machine marks its APFS volumes; on older disks it keeps a folder of its own.
+    let backups = roles.is_some_and(|r: Vec<String>| r.iter().any(|r| r == "Backup"))
+        || local && path.join("Backups.backupdb").is_dir();
+    let model = desc.as_ref().and_then(|d| d.string("DADeviceModel"));
+    let protocol = desc.as_ref().and_then(|d| d.string("DADeviceProtocol"));
+    let internal = v
+        .bool(k.internal)
+        .or_else(|| desc.as_ref().and_then(|d| d.boolean("DADeviceInternal")));
+    let available = v.u64(k.available).unwrap_or(0);
+    let available_important = v
+        .u64(k.important)
+        .filter(|&n| n > 0)
+        .unwrap_or(available)
+        .max(available);
+    Some(Volume {
+        name: v
+            .string(k.name)
+            .unwrap_or_else(|| path.display().to_string()),
+        kind: classify(local, internal, model.as_deref(), protocol.as_deref()),
+        format: v.string(k.format).unwrap_or_default(),
+        total: v.u64(k.total).unwrap_or(0),
+        available,
+        available_important,
+        purgeable: available_important - available,
+        is_root: path == Path::new("/"),
+        is_ejectable: v.bool(k.ejectable).unwrap_or(false),
+        is_removable: v.bool(k.removable).unwrap_or(false),
+        // The startup disk's system volume is read-only, but its space is everyone's.
+        can_run_out: path == Path::new("/") || !mount.read_only && !backups,
+        path: path.to_path_buf(),
+    })
+}
+
+/// The volumes Finder shows that `wanted` accepts, from the kernel's own table: it answers at
+/// once even when a network share has stopped responding.
+fn read_mounts(wanted: impl Fn(&Mount) -> bool) -> Vec<Volume> {
     // SAFETY: a null allocator means the default one; the session is +1.
     let session: Option<CFRetained<CFType>> =
         unsafe { cf::owned(DASessionCreate(std::ptr::null())) };
-    let session_ptr = session.as_deref().map(cf::ptr).unwrap_or(std::ptr::null());
-    let mut out = Vec::new();
-    for url in urls.iter() {
-        let Ok(v) = url.resourceValuesForKeys_error(&keys) else {
-            continue;
-        };
-        let v = Values(v);
-        if v.bool(k.browsable) == Some(false) {
-            continue;
-        }
-        let Some(path) = url.path().map(|p| PathBuf::from(p.to_string())) else {
-            continue;
-        };
-        let local = v.bool(k.local).unwrap_or(true);
-        let desc = if local {
-            disk_description(session_ptr, &url)
-        } else {
-            None
-        };
-        let model = desc.as_ref().and_then(|d| d.string("DADeviceModel"));
-        let protocol = desc.as_ref().and_then(|d| d.string("DADeviceProtocol"));
-        let internal = v
-            .bool(k.internal)
-            .or_else(|| desc.as_ref().and_then(|d| d.boolean("DADeviceInternal")));
-        let available = v.u64(k.available).unwrap_or(0);
-        let available_important = v
-            .u64(k.important)
-            .filter(|&n| n > 0)
-            .unwrap_or(available)
-            .max(available);
-        out.push(Volume {
-            name: v
-                .string(k.name)
-                .unwrap_or_else(|| path.display().to_string()),
-            kind: classify(local, internal, model.as_deref(), protocol.as_deref()),
-            format: v.string(k.format).unwrap_or_default(),
-            total: v.u64(k.total).unwrap_or(0),
-            available,
-            available_important,
-            purgeable: available_important - available,
-            is_root: v.bool(k.root).unwrap_or(path == Path::new("/")),
-            is_ejectable: v.bool(k.ejectable).unwrap_or(false),
-            is_removable: v.bool(k.removable).unwrap_or(false),
-            path,
-        });
-    }
-    out
+    let session = session.as_deref().map(cf::ptr).unwrap_or(std::ptr::null());
+    kipimo_core::files::mounts()
+        .iter()
+        .filter(|m| m.browsable && wanted(m))
+        .filter_map(|m| read_volume(m, session))
+        .collect()
 }
 
-/// The startup volume ("Macintosh HD").
+/// Every user-visible mounted volume, network shares included (which can be slow to answer).
+pub fn volumes() -> Vec<Volume> {
+    read_mounts(|_| true)
+}
+
+/// The startup disk alone, so no other drive can hold it up.
 pub fn boot_volume() -> Option<Volume> {
-    volumes().into_iter().find(|v| v.is_root)
+    read_mounts(|m| m.mount_point == Path::new("/")).pop()
+}
+
+/// Other internal volumes and plugged-in drives, by name. Never touches a network share, and
+/// leaves out disk images.
+pub fn other_drives() -> Vec<Volume> {
+    let mut v = read_mounts(|m| m.local && m.mount_point != Path::new("/"));
+    v.retain(|v| matches!(v.kind, VolumeKind::Internal | VolumeKind::External));
+    v.sort_by_key(|v| v.name.to_lowercase());
+    v
 }
 
 /// Free space on the startup volume (important-usage capacity) without
@@ -271,12 +279,22 @@ pub fn boot_free_bytes() -> Option<u64> {
 
 // ── Trash ──────────────────────────────────────────────────────────────────
 
+/// The size of one folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TreeSize {
+    pub bytes: u64,
+    /// Items at the top level.
+    pub items: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct TrashSize {
     /// Space the items take on disk.
     pub bytes: u64,
     /// Items at the top level, as Finder counts them.
     pub items: u64,
+    /// The part of `bytes` on the startup disk.
+    pub on_startup_disk: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -287,85 +305,62 @@ pub enum TrashError {
     Unreadable,
 }
 
-/// The user's Trash folder.
-pub fn trash_dir() -> PathBuf {
-    crate::fake_home()
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("/"))
-        .join(".Trash")
-}
-
-/// Trash folders on other mounted volumes (`/Volumes/X/.Trashes/<uid>`), which Finder empties too.
-pub fn other_trash_dirs() -> Vec<PathBuf> {
-    // SAFETY: no preconditions.
-    let uid = unsafe { libc::getuid() };
-    let Ok(rd) = std::fs::read_dir("/Volumes") else {
-        return Vec::new();
-    };
-    rd.flatten()
-        // The startup volume shows up here as a symlink to "/".
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path().join(".Trashes").join(uid.to_string()))
-        .filter(|p| p.is_dir())
-        .collect()
-}
-
-/// Size of the user's Trash, plus the Trash folders on other volumes.
+/// Size of the user's Trash, on every local drive.
 pub fn trash_size() -> Result<TrashSize, TrashError> {
-    let mut total = tree_size(&trash_dir(), None).map_err(|e| match e.kind() {
-        io::ErrorKind::PermissionDenied => TrashError::NoAccess,
-        io::ErrorKind::NotFound => TrashError::Unreadable,
-        _ => TrashError::Unreadable,
-    })?;
-    for d in other_trash_dirs() {
-        if let Ok(s) = tree_size(&d, None) {
-            total.bytes += s.bytes;
-            total.items += s.items;
+    let mut total = TrashSize::default();
+    for (i, d) in empty::folders().iter().enumerate() {
+        match tree_size(d, None) {
+            Ok(s) => {
+                if i == 0 {
+                    total.on_startup_disk = s.bytes;
+                }
+                total.bytes += s.bytes;
+                total.items += s.items;
+            }
+            // The first is the one at home; without it there is no answer.
+            Err(e) if i == 0 => {
+                return Err(match e.kind() {
+                    io::ErrorKind::PermissionDenied => TrashError::NoAccess,
+                    _ => TrashError::Unreadable,
+                });
+            }
+            Err(_) => {}
         }
     }
     Ok(total)
 }
 
-/// Last-modified time of the Trash folder, which changes whenever something
-/// is put in or taken out. Lets a background check skip re-measuring.
-pub fn trash_modified() -> Option<std::time::SystemTime> {
-    std::fs::metadata(trash_dir())
-        .and_then(|m| m.modified())
-        .ok()
+/// Every Trash folder with its last-modified time, which changes whenever something is put in
+/// or taken out. Lets a background check skip measuring again.
+pub fn trash_stamp() -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+    stamp(empty::folders())
+}
+
+fn stamp(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+    dirs.into_iter()
+        .map(|d| {
+            let modified = std::fs::metadata(&d).and_then(|m| m.modified()).ok();
+            (d, modified)
+        })
+        .collect()
 }
 
 /// Space a folder takes on disk (allocated blocks, hard links counted once,
 /// symlinks not followed) and how many entries sit directly inside it.
 /// Errors only if `root` itself can't be read; unreadable subfolders are skipped.
-pub fn tree_size(root: &Path, cancel: Option<&AtomicBool>) -> io::Result<TrashSize> {
-    let mut items = 0u64;
-    let mut bytes = 0u64;
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let mut stack = vec![(root.to_path_buf(), true)];
-    while let Some((dir, top)) = stack.pop() {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            break;
-        }
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) if top => return Err(e),
-            Err(_) => continue,
-        };
-        for entry in rd.flatten() {
-            if top {
-                items += 1;
-            }
-            let Ok(md) = entry.metadata() else { continue };
-            if md.nlink() > 1 && !md.is_dir() && !seen.insert((md.dev(), md.ino())) {
-                continue;
-            }
-            bytes += md.blocks() * 512;
-            if md.is_dir() {
-                stack.push((entry.path(), false));
-            }
-        }
-    }
-    Ok(TrashSize { bytes, items })
+pub fn tree_size(root: &Path, cancel: Option<&AtomicBool>) -> io::Result<TreeSize> {
+    let items = std::fs::read_dir(root)?.count() as u64;
+    let never = AtomicBool::new(false);
+    let sized = kipimo_core::size::measure(
+        &[root.to_path_buf()],
+        4,
+        cancel.unwrap_or(&never),
+        &mut |_| {},
+    );
+    Ok(TreeSize {
+        bytes: sized.totals[0].bytes,
+        items,
+    })
 }
 
 #[cfg(test)]
@@ -415,8 +410,21 @@ mod tests {
         let d = temp("cancel");
         std::fs::write(d.join("a"), b"x").unwrap();
         let flag = AtomicBool::new(true);
-        assert_eq!(tree_size(&d, Some(&flag)).unwrap(), TrashSize::default());
+        assert_eq!(tree_size(&d, Some(&flag)).unwrap().bytes, 0);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_change_in_any_trash_folder_changes_the_stamp() {
+        let (a, b) = (temp("stamp-a"), temp("stamp-b"));
+        let dirs = [a.clone(), b.clone()];
+        let before = stamp(dirs.clone());
+        assert_eq!(stamp(dirs.clone()), before);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::fs::write(b.join("deleted.txt"), b"x").unwrap();
+        assert_ne!(stamp(dirs), before);
+        std::fs::remove_dir_all(&a).unwrap();
+        std::fs::remove_dir_all(&b).unwrap();
     }
 
     #[test]
@@ -444,8 +452,10 @@ mod tests {
     #[test]
     fn live_boot_volume() {
         let v = boot_volume().expect("a startup volume");
+        assert!(v.is_root);
         assert!(v.total > 0 && v.available_important >= v.available);
         assert_eq!(v.kind, VolumeKind::Internal);
         assert!(boot_free_bytes().unwrap() > 0);
+        assert!(other_drives().iter().all(|d| !d.is_root));
     }
 }

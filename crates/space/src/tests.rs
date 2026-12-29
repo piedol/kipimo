@@ -1,17 +1,18 @@
-//! Move-to-Trash logic on synthetic folders, with a stand-in mover that renames items into a
-//! temporary folder: these tests never touch the real Trash.
+//! Move-to-Trash logic on synthetic folders, with a temporary folder as the Trash.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+use kipimo_core::trash::{FolderTrash, NoTrash};
 
 use crate::{EntryKind, ScanOptions, SpaceMap, TrashOutcome, TrashSkip};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-struct Temp(PathBuf);
+pub(crate) struct Temp(pub PathBuf);
 
 impl Temp {
-    fn new(label: &str) -> Temp {
+    pub fn new(label: &str) -> Temp {
         let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
         let path = base.join(format!(
             "kipimo-space-unit-{label}-{}-{}",
@@ -22,7 +23,7 @@ impl Temp {
         Temp(path)
     }
 
-    fn file(&self, rel: &str, len: usize) -> PathBuf {
+    pub fn file(&self, rel: &str, len: usize) -> PathBuf {
         let path = self.0.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, vec![1u8; len]).unwrap();
@@ -33,19 +34,6 @@ impl Temp {
 impl Drop for Temp {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Renames items into `bin` (a stand-in for the Trash) and records what it was asked to move.
-fn fake_trash<'a>(
-    bin: &'a Path,
-    calls: &'a mut Vec<PathBuf>,
-) -> impl FnMut(&Path) -> Result<Option<PathBuf>, String> + 'a {
-    move |path| {
-        calls.push(path.to_path_buf());
-        let target = bin.join(path.file_name().unwrap());
-        std::fs::rename(path, &target).map_err(|e| e.to_string())?;
-        Ok(Some(target))
     }
 }
 
@@ -76,14 +64,11 @@ fn moves_selected_items_and_updates_totals_without_rescan() {
         .unwrap()
         .size;
 
-    let mut calls = Vec::new();
-    let results = map.move_to_trash_with(
-        &[big.clone(), root.0.join("old")],
-        &mut fake_trash(&outside.0, &mut calls),
-    );
+    let trash = FolderTrash::new(outside.0.clone());
+    let results = map.move_to_trash_with(&[big.clone(), root.0.join("old")], &trash);
     // Shallowest first (so an enclosing folder goes before items inside it); results keep the
     // caller's order.
-    assert_eq!(calls, vec![root.0.join("old"), big.clone()]);
+    assert_eq!(trash.moved(), vec![root.0.join("old"), big.clone()]);
     assert_eq!(
         results[0].outcome,
         TrashOutcome::Moved {
@@ -132,7 +117,6 @@ fn refuses_everything_it_should() {
     // Created after the scan: not part of its results.
     let late = root.file("late/new.bin", 1_000);
 
-    let mut calls = Vec::new();
     let selected = vec![
         stranger.clone(),
         root.0.clone(),
@@ -145,7 +129,8 @@ fn refuses_everything_it_should() {
         folder.clone(),
         folder.clone(),
     ];
-    let results = map.move_to_trash_with(&selected, &mut fake_trash(&bin.0, &mut calls));
+    let trash = FolderTrash::new(bin.0.clone());
+    let results = map.move_to_trash_with(&selected, &trash);
     let outcomes: Vec<&TrashOutcome> = results.iter().map(|r| &r.outcome).collect();
     assert_eq!(
         outcomes[0],
@@ -167,7 +152,7 @@ fn refuses_everything_it_should() {
         &TrashOutcome::Skipped(TrashSkip::InsideAnotherSelectedItem)
     );
     // Only the one allowed item reached the mover.
-    assert_eq!(calls, vec![folder]);
+    assert_eq!(trash.moved(), vec![folder]);
     assert!(stranger.exists() && in_bundle.exists() && late.exists());
 }
 
@@ -177,13 +162,11 @@ fn failures_leave_the_tree_untouched() {
     let file = root.file("x/a.bin", 200_000);
     let map = scanned(&root.0);
     let before = map.totals();
-    let results = map.move_to_trash_with(std::slice::from_ref(&file), &mut |_: &Path| {
-        Err("not allowed".to_string())
-    });
+    let results = map.move_to_trash_with(std::slice::from_ref(&file), &NoTrash);
     assert_eq!(
         results[0].outcome,
         TrashOutcome::Failed {
-            error: "not allowed".to_string()
+            error: "no Trash configured".to_string()
         }
     );
     assert_eq!(map.totals(), before);
@@ -196,16 +179,12 @@ fn refuses_while_a_scan_runs() {
     let file = root.file("a.bin", 1_000);
     let map = scanned(&root.0);
     map.shared.scanning.store(true, Ordering::Release);
-    let mut called = false;
-    let results = map.move_to_trash_with(std::slice::from_ref(&file), &mut |_: &Path| {
-        called = true;
-        Ok(None)
-    });
+    let results = map.move_to_trash_with(std::slice::from_ref(&file), &NoTrash);
     assert_eq!(
         results[0].outcome,
         TrashOutcome::Skipped(TrashSkip::ScanRunning)
     );
-    assert!(!called);
+    assert!(file.exists());
     map.shared.scanning.store(false, Ordering::Release);
 }
 
@@ -219,8 +198,8 @@ fn items_moved_into_a_trash_folder_inside_the_root_still_count_there() {
     let map = scanned(&root.0);
     let before = map.totals();
     let bin = root.0.join("bin-folder");
-    let mut calls = Vec::new();
-    let results = map.move_to_trash_with(&[file], &mut fake_trash(&bin, &mut calls));
+    let trash = FolderTrash::new(bin.clone());
+    let results = map.move_to_trash_with(&[file], &trash);
     assert!(matches!(results[0].outcome, TrashOutcome::Moved { .. }));
     let after = map.totals();
     assert_eq!(after.bytes, before.bytes);
@@ -265,9 +244,9 @@ fn refuses_a_folder_with_a_running_program_inside() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     root.file("idle/data.bin", 10_000);
     let map = scanned(&root.0);
-    let mut calls = Vec::new();
     let selected = vec![root.0.join("Sleepy.app"), root.0.join("idle")];
-    let results = map.move_to_trash_with(&selected, &mut fake_trash(&bin.0, &mut calls));
+    let trash = FolderTrash::new(bin.0.clone());
+    let results = map.move_to_trash_with(&selected, &trash);
     // It ends on its own (no signal, so no crash report anywhere).
     let status = child.wait().unwrap();
     assert!(status.success());

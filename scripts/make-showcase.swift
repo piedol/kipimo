@@ -8,7 +8,9 @@ import zlib
 let appName = "Kipimo"
 let tagline = "System monitor and cleanup for your Mac"
 let mint = RGB(r: 0.42, g: 0.92, b: 0.70)
-let panel = CGSize(width: 720, height: 1140), tools = CGSize(width: 1640, height: 1184)
+let panel = CGSize(width: 720, height: 1140), tools = CGSize(width: 2000, height: 1240)
+/// The tools window at the size that leaves room for the panel next to it.
+let toolsScale: CGFloat = 0.72
 
 // MARK: - Family toolkit
 // The same block sits in Photon's, Tamka's, Kipimo's and Kivuko's make-showcase.swift,
@@ -317,12 +319,12 @@ do {
     let (W, H): (CGFloat, CGFloat) = (2400, 1480)
     let margin: CGFloat = 120
     let p = CGSize(width: panel.width * S, height: panel.height * S)
-    let t = CGSize(width: tools.width * S, height: tools.height * S)
+    let toolsH = tools.height * toolsScale
     let panelX = W - margin - p.width
     let c = Canvas(Int(W), Int(H), corner: 56, accent: mint,
                    glows: [Glow(x: Double(panelX + p.width / 2), top: 1220, radius: 760, alpha: 0.20)])
     c.nameBlock(appName, [tagline], x: margin, top: 104)
-    c.shot("tools-uninstall.png", expect: tools, x: margin, top: H - 96 - t.height)
+    c.shot("tools-uninstall.png", expect: tools, x: margin, top: H - 96 - toolsH, scale: toolsScale)
     c.shot("panel.png", expect: panel, x: panelX, top: 96)
     c.write("showcase.png")
 }

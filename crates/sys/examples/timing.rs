@@ -32,6 +32,8 @@ fn main() {
             smc.as_ref().and_then(|s| s.temperatures())
         });
         time("thermal", kipimo_sys::thermal::thermal_state);
+        time("startup disk", kipimo_sys::disk::boot_volume);
+        time("other drives", kipimo_sys::disk::other_drives);
         time("volumes", kipimo_sys::disk::volumes);
         time("boot free", kipimo_sys::disk::boot_free_bytes);
         let _ = time("trash", kipimo_sys::disk::trash_size);

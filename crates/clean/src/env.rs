@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use crate::native::{self, Process, RunningApp, SigningInfo, TrashError};
+use kipimo_core::trash::{NoTrash, SystemTrash, Trasher};
+
+use crate::native::{self, Process, RunningApp, SigningInfo};
 
 /// Lists running apps (and processes). Mock it in tests.
 pub trait RunningApps: Send + Sync {
@@ -17,11 +19,6 @@ pub trait RunningApps: Send + Sync {
     fn processes(&self) -> Vec<Process> {
         Vec::new()
     }
-}
-
-/// Moves one item to the Trash and returns where it landed (if known).
-pub trait Trasher: Send + Sync {
-    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, TrashError>;
 }
 
 /// Reads a bundle's code signature.
@@ -71,25 +68,6 @@ impl RunningApps for StaticProcesses {
     }
 }
 
-/// The real Trash, through `NSFileManager trashItemAtURL:` (keeps Finder's "Put Back").
-pub struct SystemTrash;
-impl Trasher for SystemTrash {
-    fn trash(&self, path: &Path) -> Result<Option<PathBuf>, TrashError> {
-        native::trash_item(path)
-    }
-}
-
-/// Refuses every move. The default for [`Env::new`], so a test can't reach the real Trash by
-/// accident.
-pub struct NoTrash;
-impl Trasher for NoTrash {
-    fn trash(&self, _path: &Path) -> Result<Option<PathBuf>, TrashError> {
-        Err(TrashError::Other(
-            "no Trash configured for this environment".into(),
-        ))
-    }
-}
-
 /// Code signatures read from each bundle's main executable (see the `codesig` module for why
 /// this doesn't go through the Security framework).
 pub struct SystemSigning;
@@ -111,7 +89,7 @@ impl SigningReader for NoSigning {
 pub struct SpotlightLastUsed;
 impl LastUsedReader for SpotlightLastUsed {
     fn last_used(&self, bundle: &Path) -> Option<i64> {
-        native::last_used(bundle)
+        kipimo_core::spotlight::last_used(bundle)
     }
 }
 
@@ -120,6 +98,27 @@ pub struct NoLastUsed;
 impl LastUsedReader for NoLastUsed {
     fn last_used(&self, _bundle: &Path) -> Option<i64> {
         None
+    }
+}
+
+/// Whether macOS knows an app by its bundle ID, wherever it is (other drives included).
+pub trait InstalledApps: Send + Sync {
+    fn knows(&self, bundle_id: &str) -> bool;
+}
+
+/// Launch Services' database.
+pub struct LaunchServices;
+impl InstalledApps for LaunchServices {
+    fn knows(&self, bundle_id: &str) -> bool {
+        native::app_known(bundle_id)
+    }
+}
+
+/// Knows no app.
+pub struct NoneInstalled;
+impl InstalledApps for NoneInstalled {
+    fn knows(&self, _bundle_id: &str) -> bool {
+        false
     }
 }
 
@@ -133,6 +132,8 @@ pub struct Env {
     pub system_root: PathBuf,
     /// Folders that hold installed apps (scanned one level deep).
     pub app_dirs: Vec<PathBuf>,
+    /// The user's Trash folders, the one at home first.
+    pub trash_folders: Vec<PathBuf>,
     /// The macOS build (`kern.osversion`), used to spot stale simulator caches.
     pub os_build: Option<String>,
     /// "Now" for age rules.
@@ -145,6 +146,7 @@ pub struct Env {
     pub trash: Arc<dyn Trasher>,
     pub signing: Arc<dyn SigningReader>,
     pub last_used: Arc<dyn LastUsedReader>,
+    pub installed: Arc<dyn InstalledApps>,
 }
 
 impl Env {
@@ -154,6 +156,7 @@ impl Env {
         let home = home.into();
         let system_root = system_root.into();
         Env {
+            trash_folders: vec![home.join(".Trash")],
             app_dirs: vec![system_root.join("Applications"), home.join("Applications")],
             home,
             system_root,
@@ -165,23 +168,25 @@ impl Env {
             trash: Arc::new(NoTrash),
             signing: Arc::new(NoSigning),
             last_used: Arc::new(NoLastUsed),
+            installed: Arc::new(NoneInstalled),
         }
     }
 
     /// The real Mac for the current user: home from the password database, `/` as system root,
     /// live process list, the real Trash, embedded code signatures and Spotlight.
     pub fn current_user() -> std::io::Result<Env> {
-        let home = fake_home()
-            .or_else(native::user_home)
+        let home = kipimo_core::home_dir()
             .ok_or_else(|| std::io::Error::other("couldn't find the user's home folder"))?;
-        let root = fake_root().unwrap_or_else(|| PathBuf::from("/"));
+        let root = kipimo_core::fake_root().unwrap_or_else(|| PathBuf::from("/"));
         let mut env = Env::new(home, root);
+        env.trash_folders = kipimo_core::empty::folders();
         env.os_build = native::os_build();
         env.own_bundle_id = own_bundle_id();
         env.running = Arc::new(SystemRunningApps);
         env.trash = Arc::new(SystemTrash);
         env.signing = Arc::new(SystemSigning);
         env.last_used = Arc::new(SpotlightLastUsed);
+        env.installed = Arc::new(LaunchServices);
         Ok(env)
     }
 
@@ -205,28 +210,6 @@ fn default_threads() -> usize {
 
 fn own_bundle_id() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    let bundle = native::outermost_app(&exe)?;
+    let bundle = kipimo_core::enclosing_app(&exe)?;
     crate::apps::BundleInfo::read(&bundle)?.bundle_id
-}
-
-/// Development builds only: `KIPIMO_FAKE_HOME` / `KIPIMO_FAKE_ROOT` stand in for the home
-/// folder and `/`, so the app can be exercised on a synthetic Mac (a throwaway disk image).
-/// Release builds ignore them.
-pub fn fake_home() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_HOME")
-}
-
-/// See [`fake_home`].
-pub fn fake_root() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_ROOT")
-}
-
-fn dev_var(name: &str) -> Option<PathBuf> {
-    if cfg!(debug_assertions) {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    } else {
-        None
-    }
 }

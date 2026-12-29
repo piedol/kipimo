@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use crate::ffi;
 use crate::model::{
     Entry, FileEntry, FolderInfo, NodeId, ScanOptions, ScanProgress, ScanSummary, SkippedFolder,
     SpaceError, Totals,
 };
 use crate::scan::{self, read_tree, write_tree};
 use crate::tree::Tree;
+use kipimo_core::files;
 
 pub(crate) struct Shared {
     pub root: PathBuf,
@@ -42,11 +42,11 @@ impl SpaceMap {
     /// symbolic links in the path; does not scan yet.
     pub fn new(root: impl AsRef<Path>, options: ScanOptions) -> Result<SpaceMap, SpaceError> {
         let given = root.as_ref();
-        let root = ffi::real_path(given).map_err(|err| SpaceError::Io {
+        let root = files::real_path(given).map_err(|err| SpaceError::Io {
             path: given.to_path_buf(),
             message: err.to_string(),
         })?;
-        match ffi::lstat(&root) {
+        match files::lstat(&root) {
             Ok(stat) if stat.is_dir => {}
             _ => return Err(SpaceError::NotAFolder(root)),
         }

@@ -13,18 +13,11 @@ use crate::inventory::{Roots, home_dir};
 use crate::launchd;
 use crate::launchd_state;
 use crate::model::{ItemKind, Scope, StartupItem};
-use crate::trash::{SystemTrash, Trasher};
+use kipimo_core::trash::{SystemTrash, Trasher};
 
 /// System Settings > General > Login Items & Extensions (macOS 13+).
 pub const LOGIN_ITEMS_SETTINGS_URL: &str =
     "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
-
-/// One shell command for the owner to run in Terminal, with what it does.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminCommand {
-    pub command: String,
-    pub explanation: String,
-}
 
 /// What happened to one selected item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,14 +28,9 @@ pub enum ActionOutcome {
         /// Where the plist is now (inside the Trash), when the system reported it.
         trashed_to: Option<PathBuf>,
     },
-    /// System-wide: needs an administrator. Kipimo doesn't escalate; run one of these sets in
-    /// Terminal.
-    NeedsAdmin {
-        /// Stop it now and keep it from starting again, without moving any file (reversible).
-        disable: Vec<AdminCommand>,
-        /// Stop it now and move its files to the Trash.
-        remove: Vec<AdminCommand>,
-    },
+    /// System-wide: needs an administrator. These Terminal commands stop it and move its
+    /// files to the Trash; [`run_with_password`] runs them.
+    NeedsAdmin { remove: Vec<String> },
     /// Managed by macOS in System Settings: open this pane.
     OpenSettings { url: String, hint: String },
     /// Not acted on, and why.
@@ -69,10 +57,10 @@ struct SystemLaunchd;
 impl UserLaunchd for SystemLaunchd {
     fn loaded(&self, label: &str) -> bool {
         // A synthetic Mac (development builds) has no jobs of its own in launchd.
-        crate::fake_root().is_none() && launchd_state::user_job_loaded(label)
+        kipimo_core::fake_root().is_none() && launchd_state::user_job_loaded(label)
     }
     fn remove(&self, label: &str) -> Result<(), String> {
-        if crate::fake_root().is_some() {
+        if kipimo_core::fake_root().is_some() {
             return Ok(());
         }
         launchd_state::remove_user_job(label)
@@ -81,7 +69,7 @@ impl UserLaunchd for SystemLaunchd {
 
 /// The label of the job in the user's launchd domain whose process is `pid`, if any.
 pub fn user_job_of_pid(pid: i32) -> Option<String> {
-    if crate::fake_root().is_some() {
+    if kipimo_core::fake_root().is_some() {
         return None;
     }
     launchd_state::jobs(false)
@@ -94,6 +82,29 @@ pub fn user_job_of_pid(pid: i32) -> Option<String> {
 /// `launchctl remove`); its plist stays, so it starts again at the next login.
 pub fn stop_user_job(label: &str) -> Result<(), String> {
     SystemLaunchd.remove(label)
+}
+
+/// The plist launchd loaded a job in the user's domain from, if it came from one.
+pub fn user_job_plist(label: &str) -> Option<PathBuf> {
+    // SAFETY: getuid never fails.
+    let service = format!("gui/{}/{label}", unsafe { libc::getuid() });
+    let out = std::process::Command::new("/bin/launchctl")
+        .args(["print", &service])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let path = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("path = "))?;
+    Some(PathBuf::from(path)).filter(|p| p.is_absolute() && p.is_file())
+}
+
+/// Starts a job that [`stop_user_job`] stopped, from its plist.
+pub fn start_user_job(plist: &Path) -> Result<(), String> {
+    // SAFETY: getuid never fails.
+    let domain = format!("gui/{}", unsafe { libc::getuid() });
+    let plist = plist.to_string_lossy().into_owned();
+    crate::switch::launchctl(&["bootstrap".into(), domain, plist])
 }
 
 /// Before a user LaunchAgent's plist goes to the Trash (uninstalling its app): remove its job
@@ -204,6 +215,36 @@ fn disable_one(
     }
 }
 
+/// The item's plist is still where launchd looks for its kind, and still describes this job.
+pub(crate) fn check_unchanged(item: &StartupItem, roots: &Roots) -> Result<(), String> {
+    let plist = item.plist_path.as_deref().ok_or("no plist path")?;
+    let folder = match (item.kind, item.scope) {
+        (ItemKind::LaunchDaemon, _) => &roots.system_daemons,
+        (_, Scope::System) => &roots.system_agents,
+        (_, Scope::User) => &roots.user_agents,
+    };
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    if plist
+        .parent()
+        .and_then(real)
+        .is_none_or(|p| real(folder) != Some(p))
+    {
+        return Err(format!(
+            "{} is not in {}",
+            plist.display(),
+            folder.display()
+        ));
+    }
+    if std::fs::symlink_metadata(plist).is_err() {
+        return Err("the plist is already gone".into());
+    }
+    let now = launchd::read_job(plist);
+    if now.label.is_some_and(|l| l != item.label) {
+        return Err("the plist changed since the scan; scan again".into());
+    }
+    Ok(())
+}
+
 fn disable_user_agent(
     item: &StartupItem,
     roots: &Roots,
@@ -215,37 +256,12 @@ fn disable_user_agent(
             reason: "no plist path".into(),
         };
     };
-    // Only ever touch a file directly inside the user's LaunchAgents folder.
-    let inside = plist
-        .parent()
-        .zip(std::fs::canonicalize(&roots.user_agents).ok())
-        .and_then(|(parent, agents)| std::fs::canonicalize(parent).ok().map(|p| p == agents))
-        .unwrap_or(false);
-    if !inside {
-        return ActionOutcome::Skipped {
-            reason: format!(
-                "{} is not in {}",
-                plist.display(),
-                roots.user_agents.display()
-            ),
-        };
+    if let Err(reason) = check_unchanged(item, roots) {
+        return ActionOutcome::Skipped { reason };
     }
-    if std::fs::symlink_metadata(plist).is_err() {
-        return ActionOutcome::Skipped {
-            reason: "the plist is already gone".into(),
-        };
-    }
-    // Re-read: if the file now describes a different job, the selection is stale.
-    let now = launchd::read_job(plist);
-    if now.label.is_some() && now.label.as_deref() != Some(item.label.as_str()) {
-        return ActionOutcome::Skipped {
-            reason: "the plist changed since the scan; scan again".into(),
-        };
-    }
+    let label = item.label.as_str();
     let mut unloaded = false;
-    if let Some(label) = now.label.as_deref()
-        && launchd.loaded(label)
-    {
+    if launchd.loaded(label) {
         if let Err(e) = launchd.remove(label) {
             return ActionOutcome::Failed {
                 error: format!("couldn't unload {label}: {e}"),
@@ -285,7 +301,7 @@ pub fn remove_leftover_entries(items: &[StartupItem]) -> Result<usize, String> {
             stopped += 1;
         }
     }
-    if crate::fake_root().is_none() {
+    if kipimo_core::fake_root().is_none() {
         open_settings(LOGIN_ITEMS_SETTINGS_URL)?;
     }
     Ok(stopped)
@@ -299,32 +315,43 @@ pub enum AdminError {
     Failed(String),
 }
 
-/// One shell script for `commands`, as root runs it: no `sudo`, and the Trash written as the
-/// user's own absolute path (root's `~` is somewhere else).
-pub(crate) fn root_script(commands: &[AdminCommand], home: &Path) -> String {
+/// One shell script for the commands of each item, as root runs it: no `sudo`, and the Trash
+/// written as the user's own absolute path (root's `~` is somewhere else). An item's commands
+/// stop at the first that fails, the next item's run all the same, and the script fails if any
+/// did. Stopping a job that isn't running fails, and must not keep the rest from running.
+pub(crate) fn root_script(items: &[Vec<String>], home: &Path) -> String {
     let trash = format!("{}/", shell_quote(&home.join(".Trash").to_string_lossy()));
-    commands
-        .iter()
-        .map(|c| {
-            let cmd = c.command.strip_prefix("sudo ").unwrap_or(&c.command);
-            cmd.replace("~/.Trash/", &trash)
-        })
-        .collect::<Vec<_>>()
-        .join(" && ")
+    let item = |commands: &Vec<String>| {
+        let commands = commands.iter().map(|c| {
+            let cmd = c
+                .strip_prefix("sudo ")
+                .unwrap_or(c)
+                .replace("~/.Trash/", &trash);
+            if cmd.starts_with("launchctl bootout ") {
+                format!("{{ {cmd} || true; }}")
+            } else {
+                cmd
+            }
+        });
+        let commands = commands.collect::<Vec<_>>().join(" && ");
+        format!("{{ {commands}; }} || failed=1; ")
+    };
+    let items: String = items.iter().map(item).collect();
+    format!("failed=0; {items}exit $failed")
 }
 
-/// Runs a [`ActionOutcome::NeedsAdmin`] command set as root, after macOS's own password
+/// Runs one or more items' [`ActionOutcome::NeedsAdmin`] commands as root, after one macOS's own password
 /// prompt (`do shell script … with administrator privileges`). The commands are the ones the
 /// user sees in the detail pane; the script goes to osascript as an argument, never pasted
 /// into AppleScript source.
-pub fn run_with_password(commands: &[AdminCommand]) -> Result<(), AdminError> {
-    if commands.is_empty() {
+pub fn run_with_password(items: &[Vec<String>]) -> Result<(), AdminError> {
+    if items.is_empty() {
         return Err(AdminError::Failed("nothing to run".into()));
     }
-    if crate::fake_root().is_some() {
+    if kipimo_core::fake_root().is_some() {
         return Ok(());
     }
-    let script = root_script(commands, &home_dir());
+    let script = root_script(items, &home_dir());
     let out = std::process::Command::new("/usr/bin/osascript")
         .args([
             "-e",
@@ -398,66 +425,42 @@ fn trash_destination(user_trash: &Path, source: &Path) -> String {
     format!("~/.Trash/{}", shell_quote(&candidate))
 }
 
-/// The admin commands for a system-wide agent or daemon.
+/// The commands that remove a system-wide agent or daemon.
 pub(crate) fn admin_plan(item: &StartupItem, uid: u32, user_trash: &Path) -> ActionOutcome {
     let Some(plist) = item.plist_path.as_deref() else {
         return ActionOutcome::Skipped {
             reason: "no plist path".into(),
         };
     };
-    let plist_q = shell_quote(&plist.to_string_lossy());
-    let has_label = !item.flags.contains(&crate::model::Flag::MalformedPlist);
     let (domain, sudo) = match item.kind {
         ItemKind::LaunchDaemon => ("system".to_string(), "sudo "),
         _ => (format!("gui/{uid}"), ""),
     };
-    let target = if has_label {
-        format!("{domain}/{}", shell_quote(&item.label))
-    } else {
-        format!("{domain} {plist_q}")
+    let to_trash = |path: &Path| {
+        format!(
+            "sudo mv -n {} {}",
+            shell_quote(&path.to_string_lossy()),
+            trash_destination(user_trash, path)
+        )
     };
-    let stop = AdminCommand {
-        command: format!("{sudo}launchctl bootout {target}"),
-        explanation: match item.kind {
-            ItemKind::LaunchDaemon => "Stops it now.".into(),
-            _ => "Stops it now in your session (no password needed).".into(),
-        },
-    };
-    let mut disable = vec![stop.clone()];
-    if has_label {
-        let service = format!("{domain}/{}", shell_quote(&item.label));
-        disable.push(AdminCommand {
-            command: format!("{sudo}launchctl disable {service}"),
-            explanation: format!(
-                "Keeps it from starting again; the file stays where it is. Undo with: {sudo}launchctl enable {service}"
-            ),
-        });
+    let mut remove = Vec::new();
+    if item.state.loaded != Some(false) {
+        let target = if item.flags.contains(&crate::model::Flag::MalformedPlist) {
+            format!("{domain} {}", shell_quote(&plist.to_string_lossy()))
+        } else {
+            format!("{domain}/{}", shell_quote(&item.label))
+        };
+        remove.push(format!("{sudo}launchctl bootout {target}"));
     }
-    let mut remove = vec![
-        stop,
-        AdminCommand {
-            command: format!(
-                "sudo mv -n {plist_q} {}",
-                trash_destination(user_trash, plist)
-            ),
-            explanation: "Moves the plist to your Trash (drag it back to restore).".into(),
-        },
-    ];
+    remove.push(to_trash(plist));
     if item.kind == ItemKind::LaunchDaemon
         && let Some(program) = item.program.as_deref()
         && program.starts_with("/Library/PrivilegedHelperTools/")
         && std::fs::symlink_metadata(program).is_ok()
     {
-        remove.push(AdminCommand {
-            command: format!(
-                "sudo mv -n {} {}",
-                shell_quote(&program.to_string_lossy()),
-                trash_destination(user_trash, program)
-            ),
-            explanation: "Moves the privileged helper it runs to your Trash.".into(),
-        });
+        remove.push(to_trash(program));
     }
-    ActionOutcome::NeedsAdmin { disable, remove }
+    ActionOutcome::NeedsAdmin { remove }
 }
 
 #[link(name = "CoreServices", kind = "framework")]
@@ -490,7 +493,7 @@ mod tests {
     use super::*;
     use crate::model::*;
     use crate::testutil::TempDir;
-    use crate::trash::fake::FolderTrash;
+    use kipimo_core::trash::FolderTrash;
     use std::cell::RefCell;
 
     #[derive(Default)]
@@ -600,7 +603,7 @@ mod tests {
         );
         assert!(!plist.exists() && !idle.exists());
         // Nothing else was touched.
-        assert_eq!(trash.moved.borrow().len(), 2);
+        assert_eq!(trash.moved().len(), 2);
     }
 
     #[test]
@@ -645,7 +648,7 @@ mod tests {
             assert!(matches!(r.outcome, ActionOutcome::Skipped { .. }), "{r:?}");
         }
         assert!(elsewhere.exists() && changed.exists());
-        assert!(trash.moved.borrow().is_empty());
+        assert!(trash.moved().is_empty());
     }
 
     #[test]
@@ -729,24 +732,16 @@ mod tests {
         daemon.program = Some(PathBuf::from(
             "/Library/PrivilegedHelperTools/com.example.helperd",
         ));
-        let ActionOutcome::NeedsAdmin { disable, remove } = admin_plan(&daemon, 501, &user_trash)
-        else {
-            panic!("expected admin commands");
-        };
-        let cmds: Vec<&str> = disable.iter().map(|c| c.command.as_str()).collect();
-        assert_eq!(
-            cmds,
-            vec![
-                "sudo launchctl bootout system/com.example.helperd",
-                "sudo launchctl disable system/com.example.helperd"
-            ]
-        );
-        assert_eq!(
-            remove[1].command,
-            "sudo mv -n /Library/LaunchDaemons/com.example.helperd.plist ~/.Trash/'com.example.helperd 2.plist'"
-        );
         // The helper isn't on this Mac, so no command for it.
-        assert_eq!(remove.len(), 2);
+        assert_eq!(
+            admin_plan(&daemon, 501, &user_trash),
+            ActionOutcome::NeedsAdmin {
+                remove: vec![
+                    "sudo launchctl bootout system/com.example.helperd".into(),
+                    "sudo mv -n /Library/LaunchDaemons/com.example.helperd.plist ~/.Trash/'com.example.helperd 2.plist'".into(),
+                ]
+            }
+        );
 
         let agent = item(
             ItemKind::LaunchAgent,
@@ -756,39 +751,26 @@ mod tests {
                 "/Library/LaunchAgents/us.example updater.plist",
             )),
         );
-        let ActionOutcome::NeedsAdmin { disable, remove } = admin_plan(&agent, 501, &user_trash)
-        else {
-            panic!("expected admin commands");
-        };
         assert_eq!(
-            disable[0].command,
-            "launchctl bootout gui/501/us.example.updater"
-        );
-        assert_eq!(
-            disable[1].command,
-            "launchctl disable gui/501/us.example.updater"
-        );
-        assert_eq!(
-            remove[1].command,
-            "sudo mv -n '/Library/LaunchAgents/us.example updater.plist' ~/.Trash/'us.example updater.plist'"
+            admin_plan(&agent, 501, &user_trash),
+            ActionOutcome::NeedsAdmin {
+                remove: vec![
+                    "launchctl bootout gui/501/us.example.updater".into(),
+                    "sudo mv -n '/Library/LaunchAgents/us.example updater.plist' ~/.Trash/'us.example updater.plist'".into(),
+                ]
+            }
         );
     }
 
     #[test]
     fn admin_commands_run_as_root_with_the_users_trash() {
-        let commands = vec![
-            AdminCommand {
-                command: "sudo launchctl bootout system/com.example.helperd".into(),
-                explanation: String::new(),
-            },
-            AdminCommand {
-                command: "sudo mv -n /Library/LaunchDaemons/a.plist ~/.Trash/'a 2.plist'".into(),
-                explanation: String::new(),
-            },
+        let commands = [
+            "sudo launchctl bootout system/com.example.helperd".to_owned(),
+            "sudo mv -n /Library/LaunchDaemons/a.plist ~/.Trash/'a 2.plist'".to_owned(),
         ];
         assert_eq!(
-            root_script(&commands, Path::new("/Users/sam smith")),
-            "launchctl bootout system/com.example.helperd && mv -n /Library/LaunchDaemons/a.plist '/Users/sam smith/.Trash'/'a 2.plist'"
+            root_script(&[commands.to_vec()], Path::new("/Users/sam smith")),
+            "failed=0; { { launchctl bootout system/com.example.helperd || true; } && mv -n /Library/LaunchDaemons/a.plist '/Users/sam smith/.Trash'/'a 2.plist'; } || failed=1; exit $failed"
         );
         assert_eq!(
             osascript_error(
@@ -797,6 +779,26 @@ mod tests {
             "mv: rename a to b: No such file or directory"
         );
         assert_eq!(osascript_error("odd (not a code)"), "odd (not a code)");
+    }
+
+    #[test]
+    fn one_item_that_fails_does_not_stop_the_next() {
+        let run = |items: &[&[&str]]| {
+            let items: Vec<Vec<String>> = items
+                .iter()
+                .map(|c| c.iter().map(|c| format!("sudo {c}")).collect())
+                .collect();
+            let script = root_script(&items, Path::new("/nowhere"));
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            let said = String::from_utf8(out.stdout).unwrap();
+            (out.status.success(), said)
+        };
+        let items: &[&[&str]] = &[&["echo a", "false", "echo b"], &["echo c", "echo d"]];
+        assert_eq!(run(items), (false, "a\nc\nd\n".into()));
+        assert_eq!(run(&items[1..]), (true, "c\nd\n".into()));
     }
 
     #[test]

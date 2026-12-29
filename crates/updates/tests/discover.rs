@@ -61,7 +61,7 @@ fn finds_apps_and_their_update_sources() {
         "SUFeedURL".into(),
         Value::String("https://feeds.test/beta.xml".into()),
     );
-    d.insert("SomethingElse".into(), Value::Boolean(true));
+    d.insert("SUAutomaticallyUpdate".into(), Value::Boolean(true));
     Value::Dictionary(d)
         .to_file_binary(prefs.join("com.example.overridden.plist"))
         .unwrap();
@@ -249,6 +249,13 @@ fn finds_apps_and_their_update_sources() {
             "Word Processor",
         ]
     );
+
+    // Sparkle apps only when told to; electron-updater always does.
+    let itself = |name: &str| apps.iter().find(|a| a.name == name).unwrap().updates_itself;
+    assert!(itself("Overridden"));
+    assert!(!itself("Contained"));
+    assert!(itself("Electron GitHub"));
+    assert!(!itself("Plain"));
 
     assert_eq!(
         source_of(&apps, "Store App"),

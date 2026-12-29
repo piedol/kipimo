@@ -1,9 +1,4 @@
 //! Moving user-selected items to the Trash, with the safety rules, and updating the tree after.
-//!
-//! Method: `NSFileManager trashItemAtURL:resultingItemURL:error:`. Checked on macOS 26.6 on a
-//! mounted disk image: it records Finder's "Put Back" location (`ptbL`/`ptbN` entries in the
-//! Trash folder's `.DS_Store`) exactly like Finder's own Move to Trash, so Put Back works. It
-//! needs no Apple Events permission to control Finder, and it never deletes anything.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -11,29 +6,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use objc2::rc::Retained;
-use objc2_foundation::{NSFileManager, NSURL};
+use kipimo_core::files;
+use kipimo_core::trash::{SystemTrash, TrashError, Trasher};
 
-use crate::ffi;
 use crate::map::SpaceMap;
 use crate::model::{TrashOutcome, TrashResult, TrashSkip};
 use crate::scan::{read_tree, write_tree};
-
-/// Moves one item to the Trash, returning where it ended up.
-pub(crate) type TrashFn<'a> = dyn FnMut(&Path) -> Result<Option<PathBuf>, String> + 'a;
-
-/// The real mover: `NSFileManager` (keeps Finder's "Put Back").
-pub(crate) fn trash_with_file_manager(path: &Path) -> Result<Option<PathBuf>, String> {
-    objc2::rc::autoreleasepool(|_| {
-        let url = NSURL::from_file_path(path).ok_or_else(|| "not a valid file path".to_string())?;
-        let manager = NSFileManager::defaultManager();
-        let mut resulting: Option<Retained<NSURL>> = None;
-        manager
-            .trashItemAtURL_resultingItemURL_error(&url, Some(&mut resulting))
-            .map_err(|err| err.localizedDescription().to_string())?;
-        Ok(resulting.and_then(|url| url.to_file_path()))
-    })
-}
 
 /// Bundles and packages whose insides are never touched: apps and their plug-ins (Kipimo never
 /// modifies apps) and document packages that break if a piece is removed.
@@ -117,7 +95,7 @@ fn is(name: &OsStr, expected: &str) -> bool {
     name.as_bytes() == expected.as_bytes()
 }
 
-fn extension_is_sealed(name: &OsStr) -> bool {
+pub(crate) fn extension_is_sealed(name: &OsStr) -> bool {
     Path::new(name)
         .extension()
         .and_then(OsStr::to_str)
@@ -215,7 +193,7 @@ fn startup_rule(parts: &[&OsStr]) -> Option<TrashSkip> {
 
 /// Why `path` must not be moved to the Trash, or `None` if it may be. `path` is absolute and
 /// normalised.
-pub(crate) fn protection(
+fn protection(
     path: &Path,
     home: Option<&Path>,
     mounts: &HashMap<PathBuf, bool>,
@@ -277,6 +255,46 @@ pub(crate) fn protection(
     startup_rule(&parts)
 }
 
+/// What [`protection`] needs to know about this Mac, read once for a batch of items.
+pub(crate) struct Protections {
+    home: Option<PathBuf>,
+    mounts: HashMap<PathBuf, bool>,
+    /// Development builds on a synthetic Mac never touch anything outside it.
+    fake: Vec<PathBuf>,
+}
+
+impl Protections {
+    pub fn now() -> Protections {
+        let real = |p: PathBuf| files::real_path(&p).ok();
+        let volumes = files::mounts_by_path().into_iter();
+        Protections {
+            home: kipimo_core::home_dir().and_then(real),
+            mounts: volumes.map(|(p, v)| (p, v.read_only)).collect(),
+            fake: [kipimo_core::fake_home(), kipimo_core::fake_root()]
+                .into_iter()
+                .flatten()
+                .filter_map(real)
+                .collect(),
+        }
+    }
+
+    /// Whether `path` (absolute and normalised) may go to the Trash now.
+    pub fn check(&self, path: &Path) -> Result<(), TrashSkip> {
+        if let Some(skip) = protection(path, self.home.as_deref(), &self.mounts) {
+            return Err(skip);
+        }
+        if !self.fake.is_empty() && !self.fake.iter().any(|f| path.starts_with(f)) {
+            return Err(TrashSkip::ProtectedLocation);
+        }
+        // A running app (or any program) inside it: moving it would pull it out from under
+        // the process.
+        if files::runs_inside(path) {
+            return Err(TrashSkip::Running);
+        }
+        Ok(())
+    }
+}
+
 /// An absolute path with `.` removed, or `None` if it is relative or contains `..`.
 fn normalize(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
@@ -301,13 +319,13 @@ impl SpaceMap {
     /// roots, ...), anything inside an app or other bundle, items already in the Trash, and
     /// items that are not part of the scan results. Refuses everything while a scan runs.
     pub fn move_to_trash(&self, selected: &[PathBuf]) -> Vec<TrashResult> {
-        self.move_to_trash_with(selected, &mut trash_with_file_manager)
+        self.move_to_trash_with(selected, &SystemTrash)
     }
 
     pub(crate) fn move_to_trash_with(
         &self,
         selected: &[PathBuf],
-        trash: &mut TrashFn<'_>,
+        trash: &dyn Trasher,
     ) -> Vec<TrashResult> {
         let busy = self
             .shared
@@ -331,11 +349,7 @@ impl SpaceMap {
         }
         let _release = Release(&self.shared.scanning);
 
-        let home = ffi::home_dir().and_then(|h| ffi::real_path(&h).ok());
-        let mounts: HashMap<PathBuf, bool> = ffi::mounts_by_path()
-            .into_iter()
-            .map(|(path, volume)| (path, volume.read_only))
-            .collect();
+        let rules = Protections::now();
         let normalized: Vec<Option<PathBuf>> = selected.iter().map(|p| normalize(p)).collect();
         // Shallowest first, so an enclosing folder is handled before the items inside it.
         let mut order: Vec<usize> = (0..selected.len()).collect();
@@ -351,7 +365,7 @@ impl SpaceMap {
                     if inside_moved || !seen.insert(path.clone()) {
                         TrashOutcome::Skipped(TrashSkip::InsideAnotherSelectedItem)
                     } else {
-                        let outcome = self.trash_one(path, home.as_deref(), &mounts, trash);
+                        let outcome = self.trash_one(path, &rules, trash);
                         if matches!(outcome, TrashOutcome::Moved { .. }) {
                             moved.insert(path.clone());
                         }
@@ -371,13 +385,7 @@ impl SpaceMap {
             .collect()
     }
 
-    fn trash_one(
-        &self,
-        path: &Path,
-        home: Option<&Path>,
-        mounts: &HashMap<PathBuf, bool>,
-        trash: &mut TrashFn<'_>,
-    ) -> TrashOutcome {
+    fn trash_one(&self, path: &Path, rules: &Protections, trash: &dyn Trasher) -> TrashOutcome {
         let root = &self.shared.root;
         if path == root.as_path() {
             return TrashOutcome::Skipped(TrashSkip::ScanRoot);
@@ -385,24 +393,10 @@ impl SpaceMap {
         if !path.starts_with(root) {
             return TrashOutcome::Skipped(TrashSkip::OutsideScannedRoot);
         }
-        if let Some(skip) = protection(path, home, mounts) {
+        if let Err(skip) = rules.check(path) {
             return TrashOutcome::Skipped(skip);
         }
-        // Development builds on a synthetic Mac never touch anything outside it.
-        let fake: Vec<PathBuf> = [crate::fake_home(), crate::fake_root()]
-            .into_iter()
-            .flatten()
-            .filter_map(|p| ffi::real_path(&p).ok())
-            .collect();
-        if !fake.is_empty() && !fake.iter().any(|f| path.starts_with(f)) {
-            return TrashOutcome::Skipped(TrashSkip::ProtectedLocation);
-        }
-        // A running app (or any program) inside it: moving it would pull it out from under
-        // the process.
-        if ffi::runs_inside(path) {
-            return TrashOutcome::Skipped(TrashSkip::Running);
-        }
-        let stat = match ffi::lstat(path) {
+        let stat = match files::lstat(path) {
             Ok(stat) => stat,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return TrashOutcome::Skipped(TrashSkip::NotFound);
@@ -428,9 +422,14 @@ impl SpaceMap {
                 }
             }
         };
-        let trashed_to = match trash(path) {
+        let trashed_to = match trash.trash(path) {
             Ok(to) => to,
-            Err(error) => return TrashOutcome::Failed { error },
+            Err(TrashError::NotFound) => return TrashOutcome::Skipped(TrashSkip::NotFound),
+            Err(e) => {
+                return TrashOutcome::Failed {
+                    error: e.to_string(),
+                };
+            }
         };
         let mut tree = write_tree(&self.shared.tree);
         let removed = match (folder, parent) {

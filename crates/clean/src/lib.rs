@@ -40,15 +40,18 @@
 //! |---|---|---|---|
 //! | `app_caches` | low | yes | `~/Library/Caches/*` (not `com.apple.*`), minus running apps' caches |
 //! | `system_caches` | medium | no | `~/Library/Caches/com.apple.*`, minus an essential list (CloudKit, iCloud, App Store, Photos analysis...) |
-//! | `logs` | low | yes | `~/Library/Logs/*`, each crash report in `DiagnosticReports` |
+//! | `logs` | low | yes | `~/Library/Logs/*`, each crash report in `DiagnosticReports`; system crash reports in `/Library/Logs` when this account may clear them |
 //! | `xcode_derived_data` | low | yes | `DerivedData/*` (skipped while Xcode runs) |
 //! | `xcode_archives` | medium | no | `.xcarchive`s older than `archive_age_days` (dSYMs!) |
 //! | `xcode_device_support` | low | yes | `* DeviceSupport/*` except the newest and those used within `device_support_keep_days` |
 //! | `xcode_simulators` | low | yes | devices whose runtime isn't installed or that are deleted (CoreSimulator metadata, no `xcrun`), stale dyld caches |
 //! | `developer_caches` | low | yes (pnpm store no) | Homebrew, npm, Yarn, pnpm, Cargo, pip, Gradle, CocoaPods, Go |
+//! | `project_builds` | medium | no | `node_modules`, `target`, `.next`, `.build`, `Pods` and Gradle `build` beside their manifest, in projects untouched for `project_idle_days` |
+//! | `installers` | medium | no | disk images and packages in Downloads and on the Desktop, older than `installer_age_days` |
+//! | `gone_apps` | high | no | what apps no longer on this Mac left in `~/Library`, still for `gone_app_days` |
 //! | `mail_downloads` | low | yes | Mail's attachment copies |
 //! | `ios_backups` | high | no | MobileSync backups older than `backup_age_days`; may be the only copy |
-//! | `trash` | — | report only | `~/.Trash`; `action == EmptyTrashInFinder`, [`clean`] refuses it |
+//! | `trash` | — | report only | the Trash on every local drive; `action == EmptyTrash`, [`clean`] refuses it |
 //!
 //! [`clean`] takes the ticked [`JunkItem`]s and returns a [`CleanReport`] with one [`ItemResult`]
 //! per item: [`ItemOutcome::Moved`], `Skipped { reason }` or `Failed { error }`. Each item is
@@ -75,6 +78,11 @@
 //! running apps, moves the app first and touches leftovers only if that worked. An app owned by
 //! root (installed by a `.pkg`) usually needs an administrator: it's reported as
 //! `SkipReason::NeedsAdmin`, never escalated.
+//!
+//! # C. Browser data
+//!
+//! [`browsers`] lists the caches, cookies and history of each browser's profiles; [`clear`]
+//! moves what the user picked to the Trash, except from a browser that is running.
 //!
 //! # Leftover finder (B and the "app moved to the Trash" alert)
 //!
@@ -117,16 +125,16 @@ mod junk;
 mod leftovers;
 mod native;
 mod plist;
+mod privacy;
 mod trash;
 mod types;
 mod uninstall;
-mod walk;
 
 pub use apps::{AppIndex, AppTarget, AppsEvent, IndexedApp, InstalledApp, Protection, list_apps};
 pub use env::{
-    Env, LastUsedReader, NoLastUsed, NoSigning, NoTrash, RunningApps, SigningReader,
-    SpotlightLastUsed, StaticProcesses, StaticRunningApps, SystemRunningApps, SystemSigning,
-    SystemTrash, Trasher, fake_home, fake_root,
+    Env, InstalledApps, LastUsedReader, LaunchServices, NoLastUsed, NoSigning, NoneInstalled,
+    RunningApps, SigningReader, SpotlightLastUsed, StaticProcesses, StaticRunningApps,
+    SystemRunningApps, SystemSigning,
 };
 pub use junk::{
     BIG_ITEM, CategoryAction, CategoryId, CategoryInfo, CategoryReport, CleanProgress, CleanReport,
@@ -136,6 +144,7 @@ pub use leftovers::{
     Confidence, KeptItem, Leftover, LeftoverKind, LeftoverReport, find_leftovers,
     find_leftovers_for_bundle, holds_user_data, remove_leftovers,
 };
-pub use native::{Process, RunningApp, SigningInfo, TrashError};
+pub use native::{Process, RunningApp, SigningInfo};
+pub use privacy::{Browser, BrowserData, Choice, DataKind, Profile, browsers, clear};
 pub use types::{ItemOutcome, ItemResult, Risk, SkipReason};
 pub use uninstall::{UninstallProgress, UninstallReport, UninstallStatus, uninstall};

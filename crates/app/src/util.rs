@@ -27,10 +27,14 @@ pub fn main_after(secs: f64, f: impl FnOnce() + Send + 'static) {
 /// Run `f` on the main run loop after `secs` seconds, from a timer in the common modes.
 /// Unlike [`main_after`] this also fires inside a nested event loop started from a main-queue
 /// block (AppKit's wait in `terminate:` is one), where the main queue can't run again.
-pub fn run_loop_after(secs: f64, f: fn()) {
-    let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| f());
-    // SAFETY: the block only calls a plain function on the main thread, where the main run
-    // loop's timers fire.
+pub fn run_loop_after(secs: f64, f: impl FnOnce() + 'static) {
+    let f = std::cell::Cell::new(Some(f));
+    let block = block2::RcBlock::new(move |_t: std::ptr::NonNull<objc2_foundation::NSTimer>| {
+        if let Some(f) = f.take() {
+            f();
+        }
+    });
+    // SAFETY: called on the main thread, where the main run loop's timers fire the block once.
     unsafe {
         let timer =
             objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(secs, false, &block);
@@ -45,6 +49,14 @@ pub fn background(f: impl FnOnce() + Send + 'static) {
         dispatch2::DispatchQoS::Utility,
     ))
     .exec_async(f);
+}
+
+/// Seconds since 1970.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 pub fn log(msg: impl AsRef<str>) {

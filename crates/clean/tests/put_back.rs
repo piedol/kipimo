@@ -11,9 +11,10 @@ use std::time::Duration;
 
 use common::*;
 use kipimo_clean::{
-    AppIndex, AppTarget, CategoryId, ItemOutcome, ItemResult, ScanOptions, SystemTrash, clean,
-    find_leftovers, remove_leftovers, scan_junk, uninstall,
+    AppIndex, AppTarget, CategoryId, ItemOutcome, ItemResult, ScanOptions, clean, find_leftovers,
+    remove_leftovers, scan_junk, uninstall,
 };
+use kipimo_core::trash::SystemTrash;
 
 fn trashed(results: &[ItemResult], image: &DiskImage) -> Vec<PathBuf> {
     results

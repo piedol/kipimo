@@ -210,10 +210,6 @@ impl Watch {
         c
     }
 
-    pub fn trash_over(&self) -> bool {
-        self.trash.active
-    }
-
     pub fn disk_low(&self) -> bool {
         self.disk.active
     }
@@ -318,10 +314,10 @@ mod tests {
             w.update(&r(3_100_000_000), &L).trash_big,
             Some(3_100_000_000)
         );
-        assert!(w.trash_over());
+        assert!(w.trash.active);
         assert_eq!(w.update(&r(3_500_000_000), &L).trash_big, None);
         w.update(&r(0), &L);
-        assert!(!w.trash_over());
+        assert!(!w.trash.active);
     }
 
     #[test]

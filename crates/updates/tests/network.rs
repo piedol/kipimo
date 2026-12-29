@@ -301,7 +301,7 @@ fn end_to_end_statuses() {
     // Updates sort first.
     assert_eq!(report.apps[0].status, Status::UpdateAvailable);
     assert_eq!(report.counts().update_available, 3);
-    assert_eq!(report.updates().count(), 3);
+    assert_eq!(report.counts().update_available, 3);
 
     // One lookup for all four App Store apps, one request per shared feed.
     let lookups = server.hits_for("/lookup");
@@ -642,6 +642,7 @@ fn vscode_service_and_private_github() {
         version: Some("1.143.0".into()),
         build: Some("1.143.0".into()),
         minimum_system_version: None,
+        updates_itself: true,
         source: kipimo_updates::UpdateSource::VsCode {
             update_url: server.base.clone(),
             quality: "stable".into(),

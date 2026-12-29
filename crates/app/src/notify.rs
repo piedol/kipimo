@@ -3,22 +3,6 @@
 //! `post(Alert)` shows one. Kipimo asks for permission the first time it has
 //! something to say, not at launch. A click (or the notification's button)
 //! runs the alert's [`Action`]. Alerts with the same `id` replace each other.
-//!
-//! For the integration step: build an [`Alert`] with a [`Kind`] (which picks
-//! the button) and an `action`, e.g. leftovers found for Zoom:
-//!
-//! ```ignore
-//! notify::post(Alert {
-//!     id: "leftovers:us.zoom.xos".into(),
-//!     title: "Zoom left 1.2 GB behind".into(),
-//!     body: "Review its leftovers and move them to the Trash.".into(),
-//!     kind: Kind::Leftovers,
-//!     action: Some(Action::Custom("leftovers:us.zoom.xos".into())),
-//! });
-//! ```
-//! A new kind of alert with its own button is `Kind::Custom { category, button }`.
-
-use std::cell::RefCell;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -46,15 +30,10 @@ pub enum Kind {
     Weekly,
     /// A new version of Kipimo.
     Update,
-    #[allow(dead_code)] // Extension point for the integration step.
-    Custom {
-        category: &'static str,
-        button: &'static str,
-    },
 }
 
 impl Kind {
-    const BUILTIN: [Kind; 7] = [
+    const ALL: [Kind; 7] = [
         Kind::Disk,
         Kind::Trash,
         Kind::Bluetooth,
@@ -73,21 +52,18 @@ impl Kind {
             Kind::Leftovers => "leftovers",
             Kind::Weekly => "weekly",
             Kind::Update => "update",
-            Kind::Custom { category, .. } => category,
         }
     }
 
-    /// The button title, or `None` for a notification you just read. A custom kind's
-    /// `button` is shown as it is.
+    /// The button title, or `None` for a notification you just read.
     pub fn button(self) -> Option<String> {
         match self {
             Kind::Disk => Some(tr("Clean Up")),
-            Kind::Trash => Some(tr("Open Trash")),
+            Kind::Trash => Some(tr("Empty Trash…")),
             Kind::Leftovers => Some(tr("Review")),
             Kind::Weekly => Some(tr("Open Kipimo")),
             Kind::Update => Some(tr("Update…")),
             Kind::Bluetooth | Kind::Drive => None,
-            Kind::Custom { button, .. } => Some(button.to_string()),
         }
     }
 }
@@ -106,10 +82,6 @@ pub struct Alert {
 /// The id of the button every category uses; it runs the alert's action.
 const BUTTON_ID: &str = "open";
 const ACTION_KEY: &str = "action";
-
-thread_local! {
-    static CUSTOM_KINDS: RefCell<Vec<Kind>> = const { RefCell::new(Vec::new()) };
-}
 
 /// UserNotifications only works inside an app bundle.
 pub fn available() -> bool {
@@ -146,13 +118,6 @@ fn category(k: Kind) -> Retained<UNNotificationCategory> {
     )
 }
 
-fn register_categories(center: &UNUserNotificationCenter) {
-    let mut kinds: Vec<Kind> = Kind::BUILTIN.to_vec();
-    CUSTOM_KINDS.with(|c| kinds.extend(c.borrow().iter().copied()));
-    let cats: Vec<_> = kinds.into_iter().map(category).collect();
-    center.setNotificationCategories(&NSSet::from_retained_slice(&cats));
-}
-
 /// Set up the delegate and button categories. No permission prompt.
 pub fn install() {
     let Some(c) = center() else {
@@ -161,7 +126,8 @@ pub fn install() {
     };
     let d = crate::ui::controller(util::mtm());
     c.setDelegate(Some(ProtocolObject::from_ref(&*d)));
-    register_categories(&c);
+    let categories = Kind::ALL.map(category);
+    c.setNotificationCategories(&NSSet::from_retained_slice(&categories));
 }
 
 fn request_for(a: &Alert) -> Retained<UNNotificationRequest> {
@@ -183,19 +149,6 @@ fn request_for(a: &Alert) -> Retained<UNNotificationRequest> {
 pub fn post(a: Alert) {
     util::log(format!("notify {}: {}", a.title, a.body));
     let Some(c) = center() else { return };
-    if let Kind::Custom { .. } = a.kind {
-        let new = CUSTOM_KINDS.with(|k| {
-            let mut k = k.borrow_mut();
-            let new = !k.contains(&a.kind);
-            if new {
-                k.push(a.kind);
-            }
-            new
-        });
-        if new {
-            register_categories(&c);
-        }
-    }
     let request = request_for(&a);
     let center = c.clone();
     let block = RcBlock::new(move |settings: std::ptr::NonNull<UNNotificationSettings>| {
@@ -248,19 +201,10 @@ mod tests {
 
     #[test]
     fn categories_are_unique() {
-        let mut ids: Vec<_> = Kind::BUILTIN.iter().map(|k| k.category()).collect();
+        let mut ids: Vec<_> = Kind::ALL.iter().map(|k| k.category()).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), Kind::BUILTIN.len());
-        assert_eq!(Kind::Trash.button().as_deref(), Some("Open Trash"));
-        assert_eq!(
-            Kind::Custom {
-                category: "x",
-                button: "Do It"
-            }
-            .button()
-            .as_deref(),
-            Some("Do It")
-        );
+        assert_eq!(ids.len(), Kind::ALL.len());
+        assert_eq!(Kind::Trash.button().as_deref(), Some("Empty Trash…"));
     }
 }

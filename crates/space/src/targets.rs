@@ -2,14 +2,14 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ffi;
 use crate::model::{ScanTarget, TargetKind};
+use kipimo_core::files;
 
 /// The places the UI can offer to scan: the home folder, the startup disk (`/`, which covers its
 /// System and Data volumes once), and every other visible mounted volume (external disks, disk
 /// images, network shares). Reads only the mount table: fast and never blocks on the network.
 pub fn scan_targets() -> Vec<ScanTarget> {
-    let mounts = ffi::mounts();
+    let mounts = files::mounts();
     let volume_of = |path: &Path| {
         mounts
             .iter()
@@ -18,7 +18,7 @@ pub fn scan_targets() -> Vec<ScanTarget> {
             .cloned()
     };
     let mut targets = Vec::new();
-    if let Some(home) = ffi::home_dir().and_then(|h| ffi::real_path(&h).ok()) {
+    if let Some(home) = kipimo_core::home_dir().and_then(|h| files::real_path(&h).ok()) {
         let volume = volume_of(&home);
         targets.push(ScanTarget {
             kind: TargetKind::Home,
@@ -38,7 +38,7 @@ pub fn scan_targets() -> Vec<ScanTarget> {
         if !is_root && (!volume.browsable || volume.never_enter()) {
             continue;
         }
-        let name = ffi::volume_name(&volume.mount_point).unwrap_or_else(|| {
+        let name = files::volume_name(&volume.mount_point).unwrap_or_else(|| {
             volume
                 .mount_point
                 .file_name()
@@ -73,7 +73,7 @@ pub fn scan_targets() -> Vec<ScanTarget> {
 /// only lets apps with Full Disk Access open. This never shows a permission prompt.
 pub fn has_full_disk_access() -> Option<bool> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(home) = ffi::home_dir() {
+    if let Some(home) = kipimo_core::home_dir() {
         candidates.push(home.join("Library/Application Support/com.apple.TCC/TCC.db"));
     }
     candidates.push(PathBuf::from(
@@ -82,7 +82,7 @@ pub fn has_full_disk_access() -> Option<bool> {
     for candidate in candidates {
         match std::fs::File::open(&candidate) {
             Ok(_) => return Some(true),
-            Err(err) if ffi::is_privacy_denial(&err) => return Some(false),
+            Err(err) if files::is_privacy_denial(&err) => return Some(false),
             Err(_) => continue,
         }
     }

@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::env::Env;
 use crate::native::{self, RunningApp};
-use crate::walk::{self, WalkEvent};
+use kipimo_core::size::{self, WalkEvent};
 
 /// The parts of a bundle's Info.plist this crate uses.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +191,7 @@ pub fn list_apps(
         apps.push(app);
     }
     let roots: Vec<PathBuf> = apps.iter().map(|a| a.path.clone()).collect();
-    let out = walk::measure(&roots, env.threads, cancel, &mut |e| match e {
+    let out = size::measure(&roots, env.threads, cancel, &mut |e| match e {
         WalkEvent::Tick { bytes, files } => on_event(AppsEvent::Progress { bytes, files }),
         WalkEvent::Done { index, totals } => on_event(AppsEvent::Sized {
             path: roots[index].clone(),

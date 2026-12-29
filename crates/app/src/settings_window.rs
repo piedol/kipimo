@@ -1,6 +1,6 @@
 //! The Settings window: General, Alerts and Weekly summary tabs, built like
-//! Photon's (stock controls in a native tabbed window, a 150 pt right-aligned
-//! label column). Every control carries `Command::Setting(id)` and writes
+//! Photon's (stock controls, a 150 pt right-aligned label column). A segmented control switches
+//! between them: the strip of an `NSTabView` draws badly on macOS 27. Every control carries `Command::Setting(id)` and writes
 //! straight to settings on change.
 
 use std::cell::RefCell;
@@ -8,15 +8,16 @@ use std::collections::HashMap;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSBackingStoreType, NSButton, NSColor, NSControl, NSControlStateValueOff,
     NSControlStateValueOn, NSDatePicker, NSDatePickerElementFlags, NSDatePickerStyle,
-    NSPopUpButton, NSTabView, NSTabViewItem, NSTextAlignment, NSTextField, NSView, NSWindow,
-    NSWindowDelegate, NSWindowStyleMask,
+    NSPopUpButton, NSSegmentSwitchTracking, NSSegmentedControl, NSTextAlignment, NSTextField,
+    NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSCalendar, NSCalendarOptions, NSCalendarUnit, NSDate, NSNotification, NSObjectProtocol, NSURL,
+    NSArray, NSCalendar, NSCalendarOptions, NSCalendarUnit, NSDate, NSNotification,
+    NSObjectProtocol, NSSize, NSURL,
 };
 
 use crate::commands::Command;
@@ -29,11 +30,14 @@ use crate::util::{self, ns};
 use crate::{app, notify};
 
 // Control ids.
+/// The tab strip.
+const TABS: u16 = 0;
 const LOGIN: u16 = 1;
 const TINT: u16 = 2;
 const REFRESH: u16 = 3;
 const FULL_DISK: u16 = 4;
 const UPDATES: u16 = 5;
+const HIDDEN: u16 = 6;
 const DISK: u16 = 10;
 const DISK_GB: u16 = 11;
 const TRASH: u16 = 12;
@@ -85,6 +89,8 @@ struct State {
     window: Retained<NSWindow>,
     _delegate: Retained<WindowDelegate>,
     controls: HashMap<u16, Retained<NSView>>,
+    /// One per tab.
+    forms: Vec<Retained<NSView>>,
     login_note: Retained<NSTextField>,
     access_note: Retained<NSTextField>,
 }
@@ -101,6 +107,8 @@ struct Form {
     controls: Vec<(u16, Retained<NSView>)>,
 }
 
+/// The height of the tab strip above the forms.
+const TABS_H: f64 = 44.0;
 const LABEL_W: f64 = 150.0;
 const X: f64 = 24.0;
 const CX: f64 = X + LABEL_W + 10.0;
@@ -210,6 +218,7 @@ impl Form {
         let w = ui::text_width(&b).max(120.0);
         b.setFrame(rect(CX - 6.0, self.y - 2.0, w + 12.0, 28.0));
         self.view.addSubview(&b);
+        self.controls.push((id, b.into_super().into_super()));
         self.y += 32.0;
     }
 }
@@ -302,12 +311,13 @@ fn trash_access_text() -> String {
 pub fn show() {
     let mtm = util::mtm();
     if let Some(w) = STATE.with(|s| s.borrow().as_ref().map(|s| s.window.clone())) {
-        ui::app(mtm).activate();
-        w.makeKeyAndOrderFront(None);
+        ui::activate();
+        ui::show_window(&w);
         return;
     }
     let s = settings::get();
-    let (w, h) = (580.0, 514.0);
+    // The height is set below, once the longest form is known.
+    let (w, h) = (580.0, 500.0);
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -319,8 +329,8 @@ pub fn show() {
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&ns(&tr("Kipimo Settings")));
-    let tabs = NSTabView::initWithFrame(NSTabView::alloc(mtm), rect(0.0, 0.0, w, h));
-    let (iw, ih) = (w - 20.0, h - 40.0);
+    let root = ui::flipped(mtm, rect(0.0, 0.0, w, h));
+    let (iw, ih) = (w - 20.0, h - TABS_H);
     let mut controls: HashMap<u16, Retained<NSView>> = HashMap::new();
 
     // General.
@@ -380,6 +390,8 @@ pub fn show() {
     g.note(&tr(
         "Only while the panel is open. When it's closed, Kipimo checks once a minute.",
     ));
+    g.section(&tr("Suggestions"));
+    g.button(&tr("Show Hidden Suggestions Again"), HIDDEN);
     g.section(&tr("Access"));
     let access_note = g.note(&trash_access_text());
     g.button(&tr("Open Full Disk Access…"), FULL_DISK);
@@ -488,19 +500,34 @@ pub fn show() {
     wk.y += 6.0;
     wk.button(&tr("Send One Now"), SUMMARY_NOW);
 
-    for (id, title, form) in [
-        ("General", tr("General"), g),
-        ("Alerts", tr("Alerts"), a),
-        ("Weekly Summary", tr("Weekly Summary"), wk),
-    ] {
-        let item =
-            unsafe { NSTabViewItem::initWithIdentifier(NSTabViewItem::alloc(), Some(&ns(id))) };
-        item.setLabel(&ns(&title));
-        item.setView(Some(&form.view));
-        tabs.addTabViewItem(&item);
+    let titles = [tr("General"), tr("Alerts"), tr("Weekly Summary")];
+    let labels: Vec<_> = titles.iter().map(|t| ns(t)).collect();
+    // SAFETY: the target and action are set below, like every other control's.
+    let tabs = unsafe {
+        NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+            &NSArray::from_retained_slice(&labels),
+            NSSegmentSwitchTracking::SelectOne,
+            None,
+            None,
+            mtm,
+        )
+    };
+    target_action(&tabs, TABS);
+    tabs.sizeToFit();
+    let tw = tabs.frame().size.width;
+    tabs.setFrame(rect((w - tw) / 2.0, 12.0, tw, 24.0));
+    root.addSubview(&tabs);
+    controls.insert(TABS, tabs.into_super().into_super());
+    let mut forms = Vec::new();
+    let ih = g.y.max(a.y).max(wk.y) + 20.0;
+    window.setContentSize(NSSize::new(w, TABS_H + ih));
+    for form in [g, a, wk] {
+        form.view.setFrame(rect(10.0, TABS_H, iw, ih));
+        root.addSubview(&form.view);
         controls.extend(form.controls);
+        forms.push(form.view);
     }
-    window.setContentView(Some(&tabs));
+    window.setContentView(Some(&root));
     let this = WindowDelegate::alloc(mtm).set_ivars(());
     let delegate: Retained<WindowDelegate> = unsafe { msg_send![super(this), init] };
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
@@ -510,23 +537,26 @@ pub fn show() {
             window: window.clone(),
             _delegate: delegate,
             controls,
+            forms,
             login_note,
             access_note,
         })
     });
+    select_tab(0);
     refresh();
-    ui::app(mtm).activate();
-    window.makeKeyAndOrderFront(None);
+    ui::activate();
+    ui::show_window(&window);
 }
 
-#[cfg(dev)]
-pub fn select_tab(i: isize) {
+pub fn select_tab(i: usize) {
+    if let Some(tabs) = control::<NSSegmentedControl>(TABS) {
+        tabs.setSelectedSegment(i as isize);
+    }
     STATE.with(|s| {
-        if let Some(s) = s.borrow().as_ref()
-            && let Some(v) = s.window.contentView()
-            && let Ok(tabs) = v.downcast::<NSTabView>()
-        {
-            tabs.selectTabViewItemAtIndex(i);
+        if let Some(s) = s.borrow().as_ref() {
+            for (n, form) in s.forms.iter().enumerate() {
+                form.setHidden(n != i);
+            }
         }
     });
 }
@@ -603,6 +633,7 @@ pub fn refresh() {
         (BLUETOOTH_PCT, s.alert_bluetooth),
         (WEEKDAY, s.weekly),
         (TIME, s.weekly),
+        (HIDDEN, crate::recommend::any_hidden()),
     ] {
         if let Some(c) = control::<NSControl>(id) {
             c.setEnabled(on);
@@ -613,6 +644,12 @@ pub fn refresh() {
 /// A control changed.
 pub fn changed(id: u16) {
     match id {
+        TABS => {
+            if let Some(tabs) = control::<NSSegmentedControl>(TABS) {
+                select_tab(tabs.selectedSegment().max(0) as usize);
+            }
+            return;
+        }
         LOGIN => app::toggle_login_item(),
         TINT => {
             let on = is_on(id);
@@ -626,6 +663,10 @@ pub fn changed(id: u16) {
             let on = is_on(id);
             settings::update(|s| s.check_updates = on);
             crate::update_ui::setting_changed();
+        }
+        HIDDEN => {
+            settings::update(|s| s.hidden.clear());
+            app::refresh_attention();
         }
         FULL_DISK => {
             if let Some(u) = NSURL::URLWithString(&ns(crate::recommend::FULL_DISK_ACCESS_URL)) {

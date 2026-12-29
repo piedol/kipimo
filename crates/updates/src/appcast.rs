@@ -372,6 +372,7 @@ mod tests {
             version: Some(version.into()),
             build: Some(build.into()),
             minimum_system_version: None,
+            updates_itself: false,
             source: UpdateSource::Sparkle {
                 feed_url: FEED.into(),
                 from_defaults: false,

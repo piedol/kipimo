@@ -11,20 +11,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kipimo_clean::{
-    AppIndex, AppTarget, AppsEvent, Env, InstalledApp, ItemOutcome, Leftover, LeftoverReport,
-    Protection, SkipReason, UninstallReport, UninstallStatus,
+    AppIndex, AppTarget, AppsEvent, InstalledApp, ItemOutcome, ItemResult, Leftover,
+    LeftoverReport, Protection, SkipReason, UninstallReport, UninstallStatus,
 };
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::NSView;
 use objc2_foundation::NSRect;
 
-use crate::engine_text;
 use crate::format;
 use crate::i18n::{tr, trf, trn};
+use crate::i18n_text::fill;
 use crate::list::{Badge, Icon, List, ListEvent, Row};
 use crate::page::{self, Header, Priority, post};
-use crate::review::{Helper, Review, ReviewApp};
+use crate::review::{Ask, Batch, Helper, Review, ReviewApp};
 use crate::tools_window::ToolPage;
 use crate::ui::rect;
 use crate::widgets::{self, Targets, Tint};
@@ -58,11 +58,17 @@ enum Msg {
     List(ListEvent),
     Sort(usize),
     Found(u64, PathBuf, Result<LeftoverReport, String>),
-    Move(Vec<Leftover>),
-    Stop(ReviewApp),
+    /// The selection when several apps are in it, and the leftovers of each it can remove.
+    FoundAll(u64, Vec<PathBuf>, Result<Vec<Found>, String>),
+    Ask(Ask),
     Stopped(PathBuf),
     Uninstalled(u64, Result<UninstallReport, String>),
+    UninstalledAll(u64, Result<Vec<UninstallReport>, String>),
+    /// The app's name, and how its files' move went.
+    Reset(u64, String, Result<Vec<ItemResult>, String>),
 }
+
+type Found = (PathBuf, Vec<Leftover>);
 
 struct State {
     ticket: u64,
@@ -78,7 +84,7 @@ struct State {
     sizes: HashMap<PathBuf, u64>,
     index: Option<Arc<AppIndex>>,
     sort: usize,
-    selected: Option<PathBuf>,
+    selected: Vec<PathBuf>,
     working: bool,
 }
 
@@ -113,6 +119,8 @@ fn build(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
     });
     list.scroll
         .setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable);
+    list.allow_multiple();
+    list.set_commands(|_| vec![(tr("Show in Finder"), 0)]);
     list.set_empty_text(&tr("Finding apps…"));
     list.add_to(&root);
     let sep = crate::ui::fill(
@@ -126,8 +134,7 @@ fn build(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
     let review = Review::new(
         mtm,
         rect(LEFT_W + 1.0, top, w - LEFT_W - 1.0, h - top),
-        |picked| post(handle, Msg::Move(picked)),
-        |app| post(handle, Msg::Stop(app)),
+        |ask| post(handle, Msg::Ask(ask)),
     );
     root.addSubview(&review.view);
     STATE.with(|s| {
@@ -145,24 +152,22 @@ fn build(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
             sizes: HashMap::new(),
             index: None,
             sort: 0,
-            selected: None,
+            selected: Vec::new(),
             working: false,
         })
     });
     root
 }
 
-/// `kipimo://demo/uninstall/<app name>`: select an app, as a click would (screenshots, checks).
+/// `kipimo://demo/uninstall/<app name>`: select an app, as a click would (screenshots, checks);
+/// `<name>+<name>` several.
 #[cfg(dev)]
-pub fn demo(name: &str) {
+pub fn demo(names: &str) {
     with(|st| {
-        if let Some(i) = st
-            .apps
-            .iter()
-            .position(|a| a.name.eq_ignore_ascii_case(name))
-        {
-            st.list.select_key(i);
-        }
+        let wanted = |a: &InstalledApp| names.split('+').any(|n| a.name.eq_ignore_ascii_case(n));
+        let apps = st.apps.iter().enumerate().filter(|(_, a)| wanted(a));
+        let keys: Vec<usize> = apps.map(|(i, _)| i).collect();
+        st.list.select_keys(&keys);
     });
 }
 
@@ -233,23 +238,35 @@ fn handle(msg: Msg) {
             });
             refresh_list();
             // An app picked before the index was ready.
-            let pending = with(|st| st.selected.clone()).flatten();
-            if let Some(p) = pending {
-                review(p);
+            review(with(|st| st.selected.clone()).unwrap_or_default());
+        }
+        Msg::List(ListEvent::Select(_)) => {
+            // Reloading the list while apps stream in re-selects the same rows; ignore that.
+            let paths = with(|st| {
+                let keys = st.list.selection().into_iter();
+                let mut paths: Vec<PathBuf> = keys
+                    .filter_map(|k| Some(st.apps.get(k)?.path.clone()))
+                    .collect();
+                paths.sort();
+                (paths != st.selected).then_some(paths)
+            });
+            match paths.flatten() {
+                Some(none) if none.is_empty() => {
+                    with(|st| {
+                        if !st.working {
+                            st.find_cancel.store(true, Ordering::Relaxed);
+                            st.selected.clear();
+                            st.review.clear("");
+                        }
+                    });
+                }
+                Some(paths) => review(paths),
+                None => {}
             }
         }
-        Msg::List(ListEvent::Select(Some(k))) => {
-            // Reloading the list while apps stream in re-selects the same row; ignore that.
-            let p = with(|st| {
-                st.apps
-                    .get(k)
-                    .map(|a| a.path.clone())
-                    .filter(|p| st.selected.as_ref() != Some(p))
-            })
-            .flatten();
-            if let Some(p) = p {
-                review(p);
-            }
+        Msg::List(ListEvent::Menu(k, _)) => {
+            let path = with(|st| Some(st.apps.get(k)?.path.clone())).flatten();
+            page::reveal(path.as_slice());
         }
         Msg::List(_) => {}
         Msg::Sort(i) => {
@@ -258,7 +275,7 @@ fn handle(msg: Msg) {
         }
         Msg::Found(ticket, path, r) => {
             with(|st| {
-                if st.ticket != ticket || st.selected.as_ref() != Some(&path) {
+                if st.ticket != ticket || st.selected != [path.clone()] {
                     return;
                 }
                 let app = review_app(st, &path);
@@ -268,12 +285,99 @@ fn handle(msg: Msg) {
                 }
             });
         }
-        Msg::Move(picked) => uninstall(picked),
-        Msg::Stop(app) => stop(app),
+        Msg::FoundAll(ticket, paths, r) => {
+            with(|st| {
+                if st.ticket != ticket || st.selected != paths {
+                    return;
+                }
+                match r {
+                    Ok(found) => {
+                        let apps = found.into_iter().filter_map(|(path, leftovers)| {
+                            let app = review_app(st, &path)?;
+                            Some(Batch { app, leftovers })
+                        });
+                        st.review.show_batch(apps.collect());
+                    }
+                    Err(e) => st.review.clear(&e),
+                }
+            });
+        }
+        Msg::Ask(Ask::Move(picked)) => uninstall(picked),
+        Msg::Ask(Ask::MoveApps(apps)) => uninstall_all(apps),
+        Msg::Ask(Ask::Stop(app)) => stop(app),
+        Msg::Ask(Ask::Reset(picked)) => reset(picked),
         Msg::Stopped(path) => {
-            let again = with(|st| st.selected.as_ref() == Some(&path)).unwrap_or(false);
-            if again {
-                review(path);
+            if with(|st| st.selected == [path.clone()]) == Some(true) {
+                review(vec![path]);
+            }
+        }
+        Msg::Reset(ticket, name, r) => {
+            with(|st| {
+                if st.ticket != ticket {
+                    return;
+                }
+                st.working = false;
+                match r {
+                    Ok(results) => {
+                        let note = if results.iter().any(|r| r.moved()) {
+                            trf(
+                                "{app} starts afresh the next time you open it. Put Back in Finder restores its files.",
+                                &[("app", &name)],
+                            )
+                        } else {
+                            String::new()
+                        };
+                        st.review.results(None, results, &note);
+                    }
+                    Err(e) => st.review.clear(&e),
+                }
+            });
+        }
+        Msg::UninstalledAll(ticket, r) => {
+            let blocked = with(|st| {
+                if st.ticket != ticket {
+                    return None;
+                }
+                st.working = false;
+                let reports = match r {
+                    Ok(reports) => reports,
+                    Err(e) => {
+                        st.review.clear(&e);
+                        return None;
+                    }
+                };
+                let gone = |a: &InstalledApp| {
+                    let mut done = reports.iter().filter(|r| r.app.moved());
+                    done.any(|r| r.app.path == a.path)
+                };
+                st.apps.retain(|a| !gone(a));
+                still_selected(st);
+                let blocked = reports.iter().find(|r| blocked_by_app_management(r));
+                let blocked = blocked.map(|r| page::app_name(&r.app.path));
+                let results: Vec<ItemResult> = reports
+                    .into_iter()
+                    .flat_map(|r| {
+                        // Files that stayed because their app did say nothing new.
+                        let leftovers = if r.app.moved() {
+                            r.leftovers
+                        } else {
+                            Vec::new()
+                        };
+                        std::iter::once(r.app).chain(leftovers)
+                    })
+                    .collect();
+                let moved = results.iter().filter(|r| r.moved()).count() as u64;
+                let note = trn(
+                    moved,
+                    "{n} item is in the Trash. Put Back in Finder restores it.",
+                    "{n} items are in the Trash. Put Back in Finder restores them.",
+                );
+                st.review.results(None, results, &note);
+                blocked
+            });
+            refresh_list();
+            if let Some(name) = blocked.flatten() {
+                offer_app_management(&name);
             }
         }
         Msg::Uninstalled(ticket, r) => {
@@ -321,21 +425,12 @@ fn handle(msg: Msg) {
                         if report.status == UninstallStatus::Done {
                             let p = report.app.path.clone();
                             st.apps.retain(|a| a.path != p);
+                            still_selected(st);
                         }
                         if blocked_by_app_management(&report) {
                             let name = name.clone();
                             // After this state update, outside `with`.
-                            crate::util::main_async(move || {
-                                if page::ask(
-                                    &trf("macOS blocked moving {app}", &[("app", &name)]),
-                                    &tr(
-                                        "Moving some signed apps needs App Management permission. Turn on Kipimo in System Settings › Privacy & Security › App Management, then try again.",
-                                    ),
-                                    &tr("Open Settings"),
-                                ) {
-                                    page::open_app_management();
-                                }
-                            });
+                            crate::util::main_async(move || offer_app_management(&name));
                         }
                         st.review.results(Some(report.app), report.leftovers, &note);
                     }
@@ -352,6 +447,18 @@ fn blocked_by_app_management(r: &UninstallReport) -> bool {
         == (ItemOutcome::Skipped {
             reason: SkipReason::AppManagement,
         })
+}
+
+fn offer_app_management(name: &str) {
+    if page::ask(
+        &trf("macOS blocked moving {app}", &[("app", name)]),
+        &tr(
+            "Moving some signed apps needs App Management permission. Turn on Kipimo in System Settings › Privacy & Security › App Management, then try again.",
+        ),
+        &tr("Open Settings"),
+    ) {
+        page::open_app_management();
+    }
 }
 
 /// Quit the app, or stop the helpers that keep it running (after asking).
@@ -382,30 +489,11 @@ fn stop(app: ReviewApp) {
     ) {
         return;
     }
-    // Apps get a polite Quit (like choosing Quit in the app); launchd jobs are removed
-    // from launchd, which stops them without a restart; anything else gets SIGTERM.
-    let mut jobs = Vec::new();
-    for h in &helpers {
-        if let Some(job) = &h.job {
-            jobs.push(job.clone());
-        } else if let Some(running) =
-            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(h.pid)
-        {
-            running.terminate();
-        } else {
-            // SAFETY: plain signal to a process of this user found inside the bundle.
-            unsafe { libc::kill(h.pid, libc::SIGTERM) };
-        }
-    }
     let path = app.path.clone();
     page::spawn(
         Priority::User,
         move || {
-            for job in &jobs {
-                if let Err(e) = kipimo_startup::stop_user_job(job) {
-                    crate::util::log(format!("couldn't stop {job}: {e}"));
-                }
-            }
+            Helper::stop(&helpers);
             // Give quitting apps a moment before looking again.
             std::thread::sleep(std::time::Duration::from_millis(1500));
         },
@@ -439,7 +527,7 @@ fn load() {
     page::spawn(
         Priority::User,
         move || {
-            let env = Env::current_user().map_err(|e| engine_text::text(&e.to_string()))?;
+            let env = super::env()?;
             let apps =
                 kipimo_clean::list_apps(&env, &mut |e| post(handle, Msg::Apps(ticket, e)), &cancel);
             let index = Arc::new(AppIndex::build(&env, &cancel));
@@ -449,44 +537,159 @@ fn load() {
     );
 }
 
-fn review(path: PathBuf) {
-    let Some((ticket, cancel, index, app)) = with(|st| {
-        if st.working {
+/// Show what the selected apps left around the Mac, once it is found.
+fn review(paths: Vec<PathBuf>) {
+    let Some((ticket, cancel, index, apps)) = with(|st| {
+        if st.working || paths.is_empty() {
             return None;
         }
         st.find_cancel.store(true, Ordering::Relaxed);
         st.find_cancel = Arc::new(AtomicBool::new(false));
-        st.selected = Some(path.clone());
-        let app = review_app(st, &path);
-        let name = app.as_ref().map(|a| a.name.clone()).unwrap_or_default();
-        st.review.loading(app.clone(), &name);
+        st.selected = paths.clone();
+        let apps: Vec<ReviewApp> = paths.iter().filter_map(|p| review_app(st, p)).collect();
+        match &apps[..] {
+            [app] => st.review.loading(Some(app.clone()), &app.name),
+            _ => {
+                let n = apps.len() as u64;
+                st.review.loading(None, &trn(n, "{n} app", "{n} apps"));
+            }
+        }
         // The index (every installed app, to know what's shared) arrives with the list.
         let index = st.index.clone()?;
-        Some((st.ticket, st.find_cancel.clone(), index, app))
+        Some((st.ticket, st.find_cancel.clone(), index, apps))
     })
     .flatten() else {
         return;
     };
-    if app.as_ref().is_some_and(|a| a.protected.is_some()) {
+    // Apps of macOS among several others just stay out of it.
+    let ours = apps.iter().filter(|a| a.protected.is_none());
+    let targets: Vec<PathBuf> = ours.map(|a| a.path.clone()).collect();
+    if targets.is_empty() {
         with(|st| {
             st.review
                 .clear(&tr("Part of macOS: it can't be uninstalled."))
         });
         return;
     }
-    let p = path.clone();
-    page::spawn(
-        Priority::User,
-        move || {
-            let env = Env::current_user().map_err(|e| engine_text::text(&e.to_string()))?;
-            let target = AppTarget::from_bundle(&env, &p).ok_or_else(|| {
+    let find = move || {
+        let env = super::env()?;
+        let find = |path: PathBuf| {
+            let target = AppTarget::from_bundle(&env, &path);
+            let report = target.map(|t| kipimo_clean::find_leftovers(&env, &t, &index, &cancel));
+            (path, report)
+        };
+        Ok::<_, String>(targets.into_iter().map(find).collect::<Vec<_>>())
+    };
+    page::spawn(Priority::User, find, move |r| {
+        let found = r.and_then(|r| r);
+        if paths.len() > 1 {
+            let leftovers = |(path, r): (PathBuf, Option<LeftoverReport>)| {
+                (path, r.map(|r| r.leftovers).unwrap_or_default())
+            };
+            let found = found.map(|f| f.into_iter().map(leftovers).collect());
+            return post(handle, Msg::FoundAll(ticket, paths, found));
+        }
+        let found = found.and_then(|mut found| {
+            let (_, report) = found.remove(0);
+            report.ok_or_else(|| {
                 tr(
                     "This app has no bundle identifier, so Kipimo can't tell which files are its own.",
                 )
-            })?;
-            Ok::<_, String>(kipimo_clean::find_leftovers(&env, &target, &index, &cancel))
+            })
+        });
+        post(handle, Msg::Found(ticket, paths[0].clone(), found));
+    });
+}
+
+/// Move the app's settings and data to the Trash; the app stays.
+fn reset(picked: Vec<Leftover>) {
+    let Some((ticket, app, report, cancel)) = with(|st| {
+        let report = st.review.report()?;
+        Some((st.ticket, st.review.app()?, report, st.cancel.clone()))
+    })
+    .flatten() else {
+        return;
+    };
+    let bytes: u64 = picked.iter().map(|l| l.bytes).sum();
+    if !page::confirm(
+        &trf("Reset {app}?", &[("app", &app.name)]),
+        &fill(
+            &trn(
+                picked.len() as u64,
+                "The {n} file ticked in the list ({size}) goes to the Trash, with the settings and data in it. {app} itself stays.",
+                "The {n} files ticked in the list ({size}) go to the Trash, with the settings and data in them. {app} itself stays.",
+            ),
+            &[("size", &format::bytes(bytes)), ("app", &app.name)],
+        ),
+        &tr("Move to Trash"),
+    ) {
+        return;
+    }
+    with(|st| {
+        st.working = true;
+        st.review.busy(&tr("Moving to the Trash…"));
+    });
+    page::spawn(
+        Priority::User,
+        move || {
+            let _moving = crate::trash_guard::moving();
+            let env = super::env()?;
+            Ok(kipimo_clean::remove_leftovers(
+                &env,
+                &report.target,
+                &picked,
+                &mut |_, _| {},
+                &cancel,
+            ))
         },
-        move |r| post(handle, Msg::Found(ticket, path, r.and_then(|r| r))),
+        move |r| post(handle, Msg::Reset(ticket, app.name, r.and_then(|r| r))),
+    );
+}
+
+fn uninstall_all(apps: Vec<Batch>) {
+    let Some((ticket, cancel)) = with(|st| (st.ticket, st.cancel.clone())) else {
+        return;
+    };
+    let bytes = |b: &Batch| b.app.bytes + b.leftovers.iter().map(|l| l.bytes).sum::<u64>();
+    let total = apps.iter().map(bytes).sum();
+    if !page::confirm(
+        &trn(
+            apps.len() as u64,
+            "Move {n} app and its files to the Trash?",
+            "Move {n} apps and their files to the Trash?",
+        ),
+        &trf(
+            "{size} in all. You can put them back from the Trash in Finder.",
+            &[("size", &format::bytes(total))],
+        ),
+        &tr("Move to Trash"),
+    ) {
+        return;
+    }
+    with(|st| {
+        st.working = true;
+        st.review.busy(&tr("Moving to the Trash…"));
+    });
+    page::spawn(
+        Priority::User,
+        move || {
+            let _moving = crate::trash_guard::moving();
+            let env = super::env()?;
+            let uninstall = |b: Batch| {
+                // One that stays open is left alone, and the report says so. After a cancel,
+                // so is everything else.
+                let path = &b.app.path;
+                if !cancel.load(Ordering::Relaxed)
+                    && (!crate::busy::is_running(path) || crate::busy::quit_and_wait(path).gone)
+                {
+                    crate::review::unload_agents(&b.leftovers);
+                }
+                let (app, files) = (&b.app, &b.leftovers);
+                kipimo_clean::uninstall(&env, &app.path, app.bytes, files, &mut |_| {}, &cancel)
+            };
+            Ok(apps.into_iter().map(uninstall).collect())
+        },
+        move |r| post(handle, Msg::UninstalledAll(ticket, r.and_then(|r| r))),
     );
 }
 
@@ -524,7 +727,7 @@ fn uninstall(picked: Vec<Leftover>) {
         Priority::User,
         move || {
             let _moving = crate::trash_guard::moving();
-            let env = Env::current_user().map_err(|e| engine_text::text(&e.to_string()))?;
+            let env = super::env()?;
             crate::review::unload_agents(&picked);
             Ok::<_, String>(kipimo_clean::uninstall(
                 &env,
@@ -537,6 +740,13 @@ fn uninstall(picked: Vec<Leftover>) {
         },
         move |r| post(handle, Msg::Uninstalled(ticket, r.and_then(|r| r))),
     );
+}
+
+/// Forgets selected apps that are gone. Otherwise the list's news that they are no longer
+/// selected would clear the results of removing them.
+fn still_selected(st: &mut State) {
+    let apps = &st.apps;
+    st.selected.retain(|p| apps.iter().any(|a| a.path == *p));
 }
 
 fn refresh_list() {
@@ -585,5 +795,10 @@ fn refresh_list() {
             })
             .collect();
         st.list.set_rows(rows);
+        // The same apps stay selected; a removed one makes the others' keys move up.
+        let apps = st.apps.iter().enumerate();
+        let selected = apps.filter(|(_, a)| st.selected.contains(&a.path));
+        let keys: Vec<usize> = selected.map(|(i, _)| i).collect();
+        st.list.select_keys(&keys);
     });
 }

@@ -1,13 +1,11 @@
-//! Thin wrappers over the macOS APIs this crate needs: Spotlight
-//! metadata (last used date), libproc (running apps), Foundation (Trash) and libc.
+//! Thin wrappers over the macOS APIs this crate needs: libproc (running apps), Foundation (Trash) and libc.
 
 use std::ffi::{CStr, CString, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::AnyObject;
-use objc2_foundation::{NSDate, NSFileManager, NSString, NSURL};
+use objc2::rc::Retained;
+use objc2_foundation::NSString;
 
 use crate::plist::{self, Plist};
 
@@ -20,9 +18,7 @@ unsafe extern "C" {
 
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
-    fn MDItemCreate(allocator: CFTypeRef, path: CFTypeRef) -> CFTypeRef;
-    fn MDItemCopyAttribute(item: CFTypeRef, name: CFTypeRef) -> CFTypeRef;
-    static kMDItemLastUsedDate: CFTypeRef;
+    fn LSCopyApplicationURLsForBundleIdentifier(id: CFTypeRef, error: *mut CFTypeRef) -> CFTypeRef;
 }
 
 /// What a bundle's code signature declares (read from the executable, not validated).
@@ -34,79 +30,6 @@ pub struct SigningInfo {
     pub platform: bool,
     /// App Group identifiers from the `com.apple.security.application-groups` entitlement.
     pub app_groups: Vec<String>,
-}
-
-/// Spotlight's `kMDItemLastUsedDate` for a path, as Unix seconds.
-pub(crate) fn last_used(path: &Path) -> Option<i64> {
-    autoreleasepool(|_| {
-        let s = NSString::from_str(path.to_str()?);
-        // SAFETY: NSString is toll-free bridged with CFString; the item is released below.
-        let item = unsafe { MDItemCreate(std::ptr::null(), Retained::as_ptr(&s).cast()) };
-        if item.is_null() {
-            return None;
-        }
-        // SAFETY: valid MDItem and attribute name; the value is +1 (or null).
-        let value = unsafe { MDItemCopyAttribute(item, kMDItemLastUsedDate) };
-        unsafe { CFRelease(item) };
-        if value.is_null() {
-            return None;
-        }
-        // SAFETY: CF objects are Objective-C objects; we take over the +1.
-        let obj: Retained<AnyObject> = unsafe { Retained::from_raw(value as *mut AnyObject) }?;
-        obj.downcast_ref::<NSDate>()
-            .map(|d| d.timeIntervalSince1970() as i64)
-    })
-}
-
-/// Why a move to the Trash failed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TrashError {
-    /// The item or its folder isn't writable by this user (an administrator must remove it).
-    PermissionDenied(String),
-    /// The item is gone.
-    NotFound,
-    Other(String),
-}
-
-impl std::fmt::Display for TrashError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TrashError::PermissionDenied(m) => write!(f, "permission denied: {m}"),
-            TrashError::NotFound => write!(f, "not found"),
-            TrashError::Other(m) => write!(f, "{m}"),
-        }
-    }
-}
-
-/// Moves an item to the Trash with `-[NSFileManager trashItemAtURL:resultingItemURL:error:]`.
-///
-/// This is the call Apple's own `/usr/bin/trash` (CarbonCore) uses, and on current macOS it
-/// writes Finder's "Put Back" records (`ptbL`/`ptbN` in the Trash folder's `.DS_Store`), so
-/// "Put Back" keeps working. Checked on macOS 26.6 against a scratch disk image.
-pub(crate) fn trash_item(path: &Path) -> Result<Option<PathBuf>, TrashError> {
-    autoreleasepool(|_| {
-        let url =
-            NSURL::from_file_path(path).ok_or_else(|| TrashError::Other("bad path".into()))?;
-        let fm = NSFileManager::defaultManager();
-        let mut out: Option<Retained<NSURL>> = None;
-        match fm.trashItemAtURL_resultingItemURL_error(&url, Some(&mut out)) {
-            Ok(()) => Ok(out.and_then(|u| u.to_file_path())),
-            Err(err) => {
-                let code = err.code();
-                let message = err.localizedDescription().to_string();
-                // NSFileNoSuchFileError = 4, NSFileWriteNoPermissionError = 513,
-                // NSFileReadNoPermissionError = 257, POSIX EACCES/EPERM.
-                match code {
-                    4 => Err(TrashError::NotFound),
-                    513 | 257 => Err(TrashError::PermissionDenied(message)),
-                    c if c == libc::EACCES as isize || c == libc::EPERM as isize => {
-                        Err(TrashError::PermissionDenied(message))
-                    }
-                    _ => Err(TrashError::Other(format!("{message} (code {code})"))),
-                }
-            }
-        }
-    })
 }
 
 /// A process running from an app bundle.
@@ -244,7 +167,7 @@ pub(crate) fn running_apps() -> Vec<RunningApp> {
         let Some(path) = pid_path(pid, &mut buf) else {
             continue;
         };
-        if let Some(bundle) = outermost_app(&path)
+        if let Some(bundle) = kipimo_core::enclosing_app(&path)
             && !bundles.contains(&bundle)
         {
             bundles.push(bundle);
@@ -264,38 +187,22 @@ pub(crate) fn running_apps() -> Vec<RunningApp> {
         .collect()
 }
 
-/// `/Applications/Foo.app/Contents/Frameworks/Bar.app/Contents/MacOS/Bar` → `/Applications/Foo.app`.
-pub(crate) fn outermost_app(path: &Path) -> Option<PathBuf> {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        out.push(comp);
-        if comp.as_os_str().as_bytes().ends_with(b".app") {
-            return Some(out);
-        }
-    }
-    None
-}
-
-/// The current user's home folder from the password database (not `$HOME`).
-pub(crate) fn user_home() -> Option<PathBuf> {
-    // SAFETY: getpwuid_r with a caller-owned buffer.
+/// Whether Launch Services knows an app with this bundle ID, on any drive.
+pub(crate) fn app_known(bundle_id: &str) -> bool {
+    let id = NSString::from_str(bundle_id);
+    // SAFETY: NSString is toll-free bridged with CFString; no error is asked for. The result is
+    // null when there is no such app, else an array to release.
     unsafe {
-        let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut result: *mut libc::passwd = std::ptr::null_mut();
-        let mut buf = vec![0 as libc::c_char; 4096];
-        let rc = libc::getpwuid_r(
-            libc::getuid(),
-            &mut pwd,
-            buf.as_mut_ptr(),
-            buf.len(),
-            &mut result,
+        let apps = LSCopyApplicationURLsForBundleIdentifier(
+            Retained::as_ptr(&id).cast(),
+            std::ptr::null_mut(),
         );
-        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
-            return None;
+        if apps.is_null() {
+            return false;
         }
-        let dir = CStr::from_ptr(pwd.pw_dir);
-        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+        CFRelease(apps);
     }
+    true
 }
 
 /// `kern.osversion`, the macOS build (for example `25G83`).

@@ -12,16 +12,19 @@ use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBorderType, NSButton, NSControlStateValueMixed, NSControlStateValueOff,
-    NSControlStateValueOn, NSControlTextEditingDelegate, NSImageView, NSScrollView, NSTableColumn,
-    NSTableColumnResizingOptions, NSTableView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewDataSource, NSTableViewDelegate, NSTableViewStyle, NSTextField, NSView, NSWorkspace,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSImageView, NSMenu, NSMenuDelegate,
+    NSMenuItem, NSScrollView, NSTableColumn, NSTableColumnResizingOptions, NSTableView,
+    NSTableViewColumnAutoresizingStyle, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewStyle, NSTextField, NSView, NSWorkspace,
 };
-use objc2_foundation::{NSIndexSet, NSNotification, NSObject, NSObjectProtocol, NSRect, NSSize};
+use objc2_foundation::{
+    NSMutableIndexSet, NSNotification, NSObject, NSObjectProtocol, NSRect, NSSize,
+};
 
 use crate::ui::{self, Weight, rect};
 use crate::util::ns;
@@ -109,14 +112,36 @@ pub enum ListEvent {
     Disclose(usize),
     Select(Option<usize>),
     DoubleClick(usize),
+    /// A command from a row's shortcut menu, by the tag it was given.
+    Menu(usize, isize),
 }
 
+/// The commands a right-click on a row offers: titles and tags.
+type Commands = Box<dyn Fn(usize) -> Vec<(String, isize)>>;
+
 type Handler = Rc<dyn Fn(ListEvent)>;
+
+/// Adds commands (titles and tags) to a shortcut menu; `target`, which must outlive it, gets
+/// them as `command:`.
+pub fn fill_menu(menu: &NSMenu, target: &AnyObject, commands: Vec<(String, isize)>) {
+    for (title, tag) in commands {
+        // SAFETY: `command:` takes a sender.
+        let item = unsafe {
+            menu.addItemWithTitle_action_keyEquivalent(&ns(&title), Some(sel!(command:)), &ns(""))
+        };
+        unsafe { item.setTarget(Some(target)) };
+        item.setTag(tag);
+    }
+}
 
 pub struct SourceIvars {
     rows: RefCell<Vec<Row>>,
     handler: RefCell<Option<Handler>>,
     row_height: Cell<f64>,
+    commands: RefCell<Option<Commands>>,
+    table: RefCell<Option<Weak<NSTableView>>>,
+    /// The row the open shortcut menu belongs to.
+    menu_key: Cell<usize>,
 }
 
 define_class!(
@@ -161,13 +186,30 @@ define_class!(
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn selection_changed(&self, n: &NSNotification) {
             let Some(table) = n.object().and_then(|o| o.downcast::<NSTableView>().ok()) else { return };
-            let i = table.selectedRow();
-            let key = (i >= 0).then(|| self.ivars().rows.borrow().get(i as usize).map(|r| r.key)).flatten();
-            self.emit(ListEvent::Select(key));
+            self.emit(ListEvent::Select(self.key_at(table.selectedRow())));
+        }
+    }
+
+    unsafe impl NSMenuDelegate for Source {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn menu_needs_update(&self, menu: &NSMenu) {
+            menu.removeAllItems();
+            let table = self.ivars().table.borrow().as_ref().and_then(Weak::load);
+            let Some(key) = table.and_then(|t| self.key_at(t.clickedRow())) else { return };
+            self.ivars().menu_key.set(key);
+            let commands = self.ivars().commands.borrow();
+            fill_menu(menu, self, commands.as_ref().map(|c| c(key)).unwrap_or_default());
         }
     }
 
     impl Source {
+        #[unsafe(method(command:))]
+        fn command(&self, sender: Option<&NSMenuItem>) {
+            if let Some(item) = sender {
+                self.emit(ListEvent::Menu(self.ivars().menu_key.get(), item.tag()));
+            }
+        }
+
         #[unsafe(method(toggle:))]
         fn toggle(&self, sender: Option<&AnyObject>) {
             if let Some(k) = self.key_of(sender) {
@@ -185,9 +227,7 @@ define_class!(
         #[unsafe(method(doubleClick:))]
         fn double_click(&self, sender: Option<&AnyObject>) {
             let Some(table) = sender.and_then(|s| s.downcast_ref::<NSTableView>()) else { return };
-            let i = table.clickedRow();
-            let key = (i >= 0).then(|| self.ivars().rows.borrow().get(i as usize).map(|r| r.key)).flatten();
-            if let Some(k) = key {
+            if let Some(k) = self.key_at(table.clickedRow()) {
                 self.emit(ListEvent::DoubleClick(k));
             }
         }
@@ -205,7 +245,13 @@ impl Source {
 
     fn key_of(&self, sender: Option<&AnyObject>) -> Option<usize> {
         let tag: isize = unsafe { msg_send![sender?, tag] };
-        self.ivars().rows.borrow().get(tag as usize).map(|r| r.key)
+        self.key_at(tag)
+    }
+
+    /// The key of the row at an index (-1: none).
+    fn key_at(&self, row: isize) -> Option<usize> {
+        let rows = self.ivars().rows.borrow();
+        rows.get(usize::try_from(row).ok()?).map(|r| r.key)
     }
 
     fn emit(&self, e: ListEvent) {
@@ -474,6 +520,9 @@ impl List {
                 rows: RefCell::new(Vec::new()),
                 handler: RefCell::new(Some(Rc::new(on_event))),
                 row_height: Cell::new(row_height),
+                commands: RefCell::new(None),
+                table: RefCell::new(None),
+                menu_key: Cell::new(0),
             });
             let s: Retained<Source> = unsafe { msg_send![super(this), init] };
             s
@@ -515,52 +564,72 @@ impl List {
         parent.addSubview(&self.empty);
     }
 
+    /// Give rows a shortcut menu; its commands come back as [`ListEvent::Menu`].
+    pub fn set_commands(&self, commands: impl Fn(usize) -> Vec<(String, isize)> + 'static) {
+        let menu = NSMenu::new(MainThreadMarker::from(&*self.table));
+        menu.setAutoenablesItems(false);
+        menu.setDelegate(Some(ProtocolObject::from_ref(&*self.source)));
+        *self.source.ivars().commands.borrow_mut() = Some(Box::new(commands));
+        *self.source.ivars().table.borrow_mut() = Some(Weak::from_retained(&self.table));
+        // SAFETY: called on the main thread, like every use of the table.
+        unsafe { self.table.setMenu(Some(&menu)) };
+    }
+
     /// Hide the list entirely (an empty table still draws its background).
     pub fn set_hidden(&self, hidden: bool) {
         self.scroll.setHidden(hidden);
     }
 
-    /// Replace every row, keeping the selection on the same key when it's still there.
+    /// Let the user select several rows (Command- or Shift-click).
+    pub fn allow_multiple(&self) {
+        self.table.setAllowsMultipleSelection(true);
+    }
+
+    /// Replace every row, keeping the selection on the same keys where they're still there.
     pub fn set_rows(&self, rows: Vec<Row>) {
-        let selected = self.selected();
+        let selected = self.selection();
         self.empty
             .setHidden(!rows.is_empty() || self.empty_msg.borrow().is_empty());
         *self.source.ivars().rows.borrow_mut() = rows;
         self.table.reloadData();
-        if let Some(k) = selected {
-            self.select_key(k);
-        }
+        self.select_keys(&selected);
+    }
+
+    /// The keys of every selected row, top to bottom.
+    pub fn selection(&self) -> Vec<usize> {
+        let rows = self.table.selectedRowIndexes();
+        (0..self.len())
+            .filter(|i| rows.containsIndex(*i))
+            .filter_map(|i| self.source.key_at(i as isize))
+            .collect()
     }
 
     pub fn len(&self) -> usize {
         self.source.ivars().rows.borrow().len()
     }
 
-    pub fn selected(&self) -> Option<usize> {
-        let i = self.table.selectedRow();
-        (i >= 0)
-            .then(|| {
-                self.source
-                    .ivars()
-                    .rows
-                    .borrow()
-                    .get(i as usize)
-                    .map(|r| r.key)
-            })
-            .flatten()
+    pub fn select_key(&self, key: usize) {
+        self.select_keys(&[key]);
     }
 
-    pub fn select_key(&self, key: usize) {
-        let i = self
-            .source
-            .ivars()
-            .rows
-            .borrow()
-            .iter()
-            .position(|r| r.key == key);
-        if let Some(i) = i {
-            self.table
-                .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(i), false);
+    /// Select exactly these rows.
+    pub fn select_keys(&self, keys: &[usize]) {
+        let keys: std::collections::HashSet<&usize> = keys.iter().collect();
+        let rows = NSMutableIndexSet::new();
+        for (i, row) in self.source.ivars().rows.borrow().iter().enumerate() {
+            if keys.contains(&row.key) {
+                rows.addIndex(i);
+            }
+        }
+        self.table
+            .selectRowIndexes_byExtendingSelection(&rows, false);
+    }
+
+    /// What a right-click acts on: the selection when the row is part of it, else that row,
+    /// which it selects.
+    pub fn click(&self, key: usize) {
+        if !self.selection().contains(&key) {
+            self.select_key(key);
         }
     }
 
@@ -574,6 +643,7 @@ impl List {
     /// Drop the closure (and whatever it captured) before the views go.
     pub fn detach(&self) {
         self.source.ivars().handler.borrow_mut().take();
+        self.source.ivars().commands.borrow_mut().take();
         unsafe {
             self.table.setDataSource(None);
             self.table.setDelegate(None);

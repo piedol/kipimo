@@ -7,7 +7,7 @@
 //! [`WORKER_ARG`]) at background priority: a junk scan, the update check
 //! (feeds cached for a day) and a startup-items scan. Whatever memory those
 //! need goes away with the child, so the menu-bar process stays at its idle
-//! footprint.
+//! footprint. The results are kept in the preferences, so a restart doesn't lose them.
 
 use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read};
@@ -15,32 +15,113 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use kipimo_clean::{CategoryId, Env, ScanOptions};
-use kipimo_startup::{Flag, StartupItem};
+use kipimo_clean::Env;
+use kipimo_startup::{BtmSource, Flag, Inventory, StartupItem};
+use kipimo_updates::{AppUpdate, Status};
+use objc2_foundation::NSUserDefaults;
 use serde::{Deserialize, Serialize};
 
-use crate::actions::Action;
-use crate::i18n::{tr, trf, trn};
-use crate::i18n_text::fill;
-use crate::recommend::{self, Facts, Recommendation, Source};
-use crate::tools_window::Tab;
-use crate::{format, page, util};
+use crate::recommend::Facts;
+use crate::util::ns;
+use crate::{page, util};
 
 /// First argument that makes the executable run the background check and exit.
 pub const WORKER_ARG: &str = "--kipimo-insights";
 const LINE_PREFIX: &str = "KIPIMO-INSIGHTS ";
-/// Junk above this becomes a recommendation.
-pub const JUNK_WORTH_IT: u64 = 3_000_000_000;
+/// Where the results are kept, as JSON.
+const STORE_KEY: &str = "insights";
+/// How often the background check runs (seconds).
+const DAILY: i64 = 24 * 3600;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     /// What a cleanup with the default ticks frees.
     pub junk_selected: Option<u64>,
-    pub junk_total: Option<u64>,
-    /// Apps with an update this Mac can install.
+    /// Apps with an update this Mac can install that they won't install by themselves.
     pub updates: Option<Vec<String>>,
     /// Startup items that are unsigned, invalidly signed or orphaned (not Apple's).
     pub suspicious: Option<Vec<Suspect>>,
+    /// Every startup item that isn't Apple's.
+    #[serde(default)]
+    pub startup: Option<Vec<Entry>>,
+    /// macOS let that scan read the login items (it needs Full Disk Access).
+    #[serde(default)]
+    pub logins_read: bool,
+    /// The startup items were on screen, so none of them is news.
+    #[serde(default)]
+    pub startup_seen: bool,
+    /// Time Machine's last backup (Unix seconds); only the background check reads it.
+    #[serde(default)]
+    pub backup: Option<i64>,
+}
+
+/// A startup item, by its stable id.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    pub name: String,
+}
+
+/// What outlives a restart.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Known {
+    summary: Summary,
+    /// When the background check last finished (Unix seconds).
+    checked_at: i64,
+    /// Ids of the startup items seen so far.
+    startup: Vec<String>,
+    /// Whether launchd's items and the login items were ever read.
+    scanned: [bool; 2],
+    /// Those added since the user last looked.
+    new_startup: Vec<Entry>,
+}
+
+impl Known {
+    fn learn(&mut self, mut s: Summary) {
+        if let Some(items) = s.startup.take() {
+            self.note_startup(items, s.logins_read);
+        }
+        if std::mem::take(&mut s.startup_seen) {
+            self.new_startup.clear();
+        }
+        self.summary.merge(s);
+    }
+
+    /// Finds the items that weren't there before. Login items (`btm:`) can only be read with
+    /// Full Disk Access, so the first scan of either sort is the starting point, not news.
+    fn note_startup(&mut self, items: Vec<Entry>, logins_read: bool) {
+        let login = |id: &str| id.starts_with("btm:");
+        let before = self.scanned;
+        self.scanned = [true, before[1] || logins_read];
+        self.new_startup
+            .retain(|n| items.iter().any(|i| i.id == n.id));
+        for item in items {
+            if self.startup.contains(&item.id) {
+                continue;
+            }
+            self.startup.push(item.id.clone());
+            if before[login(&item.id) as usize] {
+                self.new_startup.push(item);
+            }
+        }
+    }
+
+    fn load() -> Known {
+        NSUserDefaults::standardUserDefaults()
+            .stringForKey(&ns(STORE_KEY))
+            .and_then(|j| serde_json::from_str(&j.to_string()).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let json = serde_json::to_string(self).unwrap_or_default();
+        // SAFETY: a string is a property-list value.
+        unsafe {
+            NSUserDefaults::standardUserDefaults()
+                .setObject_forKey(Some(&ns(&json)), &ns(STORE_KEY))
+        };
+    }
 }
 
 /// A suspicious startup item, with the keys that ignore it (see [`crate::ignore`]). The keys
@@ -49,30 +130,35 @@ pub struct Summary {
 pub struct Suspect {
     pub name: String,
     pub keys: Vec<String>,
+    /// Altered since it was signed, or signed with a certificate macOS rejects.
+    #[serde(default)]
+    pub serious: bool,
 }
 
 impl Summary {
     /// The suspicious items the user hasn't ignored.
-    pub fn suspects(&self, ignored: &[String]) -> Option<Vec<String>> {
-        self.suspicious.as_ref().map(|v| {
-            v.iter()
-                .filter(|s| !crate::ignore::covered(&s.keys, ignored))
-                .map(|s| s.name.clone())
-                .collect()
-        })
+    fn suspects(&self, ignored: &[String]) -> Vec<Suspect> {
+        self.suspicious
+            .iter()
+            .flatten()
+            .filter(|s| !crate::ignore::covered(&s.keys, ignored))
+            .cloned()
+            .collect()
     }
 
     /// Keep what `other` doesn't know.
     pub fn merge(&mut self, other: Summary) {
         if other.junk_selected.is_some() {
             self.junk_selected = other.junk_selected;
-            self.junk_total = other.junk_total;
         }
         if other.updates.is_some() {
             self.updates = other.updates;
         }
         if other.suspicious.is_some() {
             self.suspicious = other.suspicious;
+        }
+        if other.backup.is_some() {
+            self.backup = other.backup;
         }
     }
 }
@@ -89,46 +175,60 @@ pub struct Leftovers {
 }
 
 thread_local! {
-    static SUMMARY: RefCell<Summary> = RefCell::new(Summary::default());
+    static KNOWN: RefCell<Known> = RefCell::new(Known::load());
     static LEFTOVERS: RefCell<Vec<Leftovers>> = const { RefCell::new(Vec::new()) };
 }
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub fn summary() -> Summary {
-    SUMMARY.with(|s| s.borrow().clone())
+    KNOWN.with(|k| k.borrow().summary.clone())
 }
 
-fn update(f: impl FnOnce(&mut Summary)) {
+/// Something was learned. Pages run in the tools process, which passes it to the menu-bar app.
+pub fn learn(s: Summary) {
     if crate::tools_process::is_child() {
-        // Pages run in the tools process: tell the menu-bar app.
-        let mut s = Summary::default();
-        f(&mut s);
         crate::tools_process::report_insights(&s);
         return;
     }
-    SUMMARY.with(|s| f(&mut s.borrow_mut()));
+    change(|k| k.learn(s));
     crate::app::refresh_attention();
 }
 
-/// What the tools process learned.
-pub fn merge(s: Summary) {
-    update(|cur| cur.merge(s));
-}
-
-pub fn junk_scanned(selected: u64, total: u64) {
-    update(|s| {
-        s.junk_selected = Some(selected);
-        s.junk_total = Some(total);
+fn change(f: impl FnOnce(&mut Known)) {
+    KNOWN.with(|k| {
+        let mut k = k.borrow_mut();
+        f(&mut k);
+        k.save();
     });
 }
 
-pub fn updates_checked(names: Vec<String>) {
-    update(|s| s.updates = Some(names));
+pub fn junk_scanned(selected: u64) {
+    learn(Summary {
+        junk_selected: Some(selected),
+        ..Summary::default()
+    });
+}
+
+pub fn updates_checked(apps: &[AppUpdate]) {
+    learn(Summary {
+        updates: Some(waiting(apps)),
+        ..Summary::default()
+    });
+}
+
+/// The names of the apps whose update waits for the user.
+fn waiting(apps: &[AppUpdate]) -> Vec<String> {
+    let hidden = crate::settings::hidden_updates();
+    apps.iter()
+        .filter(|u| u.status == Status::UpdateAvailable)
+        .filter(|u| !u.app.updates_itself && !hidden.contains(&u.app.path))
+        .map(|u| u.app.name.clone())
+        .collect()
 }
 
 /// Not Apple's, and unsigned, invalidly signed, untrusted or orphaned.
-pub fn suspicious(items: &[StartupItem]) -> Vec<Suspect> {
+fn suspicious(items: &[StartupItem]) -> Vec<Suspect> {
     items
         .iter()
         .filter(|i| !i.is_apple())
@@ -144,13 +244,41 @@ pub fn suspicious(items: &[StartupItem]) -> Vec<Suspect> {
         .map(|i| Suspect {
             name: i.name.clone(),
             keys: crate::ignore::item_keys(i),
+            serious: i
+                .flags
+                .iter()
+                .any(|f| matches!(f, Flag::InvalidSignature | Flag::UntrustedCertificate)),
         })
         .collect()
 }
 
-pub fn startup_scanned(items: &[StartupItem]) {
-    let names = suspicious(items);
-    update(|s| s.suspicious = Some(names));
+fn entries(items: &[StartupItem]) -> Vec<Entry> {
+    items
+        .iter()
+        .filter(|i| !i.is_apple())
+        .map(|i| Entry {
+            id: i.id.clone(),
+            name: i.name.clone(),
+        })
+        .collect()
+}
+
+/// What a finished scan says about the startup items.
+fn startup_summary(inv: &Inventory) -> Summary {
+    Summary {
+        suspicious: Some(suspicious(&inv.items)),
+        startup: Some(entries(&inv.items)),
+        logins_read: matches!(inv.btm_source, BtmSource::Database(_) | BtmSource::SflTool),
+        ..Summary::default()
+    }
+}
+
+/// Startup items finished a scan and shows it.
+pub fn startup_scanned(inv: &Inventory) {
+    learn(Summary {
+        startup_seen: true,
+        ..startup_summary(inv)
+    });
 }
 
 pub fn leftovers_found(l: Leftovers) {
@@ -226,108 +354,29 @@ pub fn leftovers_reviewed(bundle_id: &str) {
     crate::app::refresh_attention();
 }
 
-// ── Recommendation sources ─────────────────────────────────────────────────
-
-struct Junk;
-impl Source for Junk {
-    fn recommend(&self, facts: &Facts) -> Option<Recommendation> {
-        let bytes = summary().junk_selected.filter(|b| *b >= JUNK_WORTH_IT)?;
-        Some(Recommendation {
-            id: "junk".into(),
-            title: trf(
-                "Clean up {size} of junk",
-                &[("size", &format::bytes(bytes))],
-            ),
-            detail: tr("Caches and logs; they rebuild."),
-            button: Some((tr("Clean up"), Action::OpenTools(Tab::Clean))),
-            priority: 70,
-            // A suggestion, not a problem: colour the menu-bar icon only when space is short.
-            nag: facts.disk_low,
-        })
-    }
+/// What the recommendations need from here.
+pub fn facts() -> Facts {
+    let ignored = crate::settings::get().ignored;
+    KNOWN.with(|s| {
+        let s = s.borrow();
+        let summary = &s.summary;
+        Facts {
+            junk: summary.junk_selected,
+            updates: summary.updates.clone().unwrap_or_default(),
+            suspects: summary.suspects(&ignored),
+            new_startup: s.new_startup.iter().map(|e| e.name.clone()).collect(),
+            leftovers: LEFTOVERS.with(|v| v.borrow().last().cloned()),
+            backup_days: summary
+                .backup
+                .map(|t| (util::unix_now() - t).max(0) as u64 / 86_400),
+            ..Facts::default()
+        }
+    })
 }
 
-struct Updates;
-impl Source for Updates {
-    fn recommend(&self, _: &Facts) -> Option<Recommendation> {
-        let names = summary().updates.filter(|n| !n.is_empty())?;
-        let title = match names.len() {
-            1 => trf("{app} has an update", &[("app", &names[0])]),
-            n => trn(
-                n as u64,
-                "{n} app update is waiting",
-                "{n} app updates are waiting",
-            ),
-        };
-        Some(Recommendation {
-            id: "updates".into(),
-            title,
-            detail: names.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
-            button: Some((tr("Review"), Action::OpenTools(Tab::Updates))),
-            priority: 40,
-            // Updates are almost always waiting somewhere: don't keep the icon orange for them.
-            nag: false,
-        })
-    }
-}
-
-struct LeftoverFiles;
-impl Source for LeftoverFiles {
-    fn recommend(&self, _: &Facts) -> Option<Recommendation> {
-        let l = LEFTOVERS.with(|v| v.borrow().last().cloned())?;
-        Some(Recommendation {
-            id: format!("leftovers:{}", l.bundle_id),
-            title: trf("Leftovers from {app} found", &[("app", &l.name)]),
-            // Administrator-owned files can't be measured; don't claim "0 bytes".
-            detail: if l.bytes == 0 {
-                trn(l.count as u64, "{n} file", "{n} files")
-            } else {
-                fill(
-                    &trn(l.count as u64, "{n} file, {size}", "{n} files, {size}"),
-                    &[("size", &format::bytes(l.bytes))],
-                )
-            },
-            button: Some((
-                tr("Review"),
-                Action::Custom(format!("leftovers:{}", l.bundle_id)),
-            )),
-            priority: 80,
-            nag: true,
-        })
-    }
-}
-
-struct Startup;
-impl Source for Startup {
-    fn recommend(&self, _: &Facts) -> Option<Recommendation> {
-        let ignored = crate::settings::get().ignored;
-        let names = summary().suspects(&ignored).filter(|n| !n.is_empty())?;
-        Some(Recommendation {
-            id: "startup".into(),
-            title: match names.len() {
-                1 => trf(
-                    "{item} starts on its own and isn't signed properly",
-                    &[("item", &names[0])],
-                ),
-                n => trn(
-                    n as u64,
-                    "{n} startup item needs a look",
-                    "{n} startup items need a look",
-                ),
-            },
-            detail: names.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
-            button: Some((tr("Review"), Action::OpenTools(Tab::Startup))),
-            priority: 60,
-            nag: true,
-        })
-    }
-}
-
-pub fn register_sources() {
-    recommend::register(Box::new(LeftoverFiles));
-    recommend::register(Box::new(Junk));
-    recommend::register(Box::new(Startup));
-    recommend::register(Box::new(Updates));
+/// The user has looked at the new startup items.
+pub fn startup_seen() {
+    change(|k| k.new_startup.clear());
 }
 
 // ── The background check (child process) ───────────────────────────────────
@@ -344,15 +393,14 @@ pub fn worker_main() -> i32 {
     });
     let cancel = AtomicBool::new(false);
     let fda = page::full_disk_access();
-    let mut s = Summary::default();
+    let inv = kipimo_startup::scan(&kipimo_startup::ScanOptions::default(), &cancel, |_, _| {});
+    let mut s = startup_summary(&inv);
     if let Ok(env) = Env::current_user() {
-        let mut opts = ScanOptions::default();
-        if fda == Some(false) {
-            opts.categories.retain(|c| *c != CategoryId::MailDownloads);
-        }
+        let mut opts = crate::pages::clean::scan_options(fda != Some(false));
+        // Only what starts ticked counts here, and the rest takes the longest to find.
+        opts.categories.retain(|c| c.info().default_selected);
         let r = kipimo_clean::scan_junk(&env, &opts, &mut |_| {}, &cancel);
         s.junk_selected = Some(r.selected_bytes);
-        s.junk_total = Some(r.total_bytes);
     }
     let report = kipimo_updates::scan(
         &crate::pages::updates::discover_options(),
@@ -360,9 +408,8 @@ pub fn worker_main() -> i32 {
         |_| {},
         &cancel,
     );
-    s.updates = Some(report.updates().map(|u| u.app.name.clone()).collect());
-    let inv = kipimo_startup::scan(&kipimo_startup::ScanOptions::default(), &cancel, |_, _| {});
-    s.suspicious = Some(suspicious(&inv.items));
+    s.updates = Some(waiting(&report.apps));
+    s.backup = kipimo_sys::backup::last_backup();
     println!(
         "{LINE_PREFIX}{}",
         serde_json::to_string(&s).unwrap_or_default()
@@ -405,7 +452,12 @@ pub fn refresh(done: impl FnOnce(Summary) + Send + 'static) {
             RUNNING.store(false, Ordering::Release);
             match r {
                 Ok(Ok(s)) => {
-                    update(|cur| cur.merge(s.clone()));
+                    change(|k| {
+                        k.checked_at = util::unix_now();
+                        // It may have been switched off since.
+                        k.summary.backup = None;
+                    });
+                    learn(s.clone());
                     done(s);
                 }
                 Ok(Err(e)) | Err(e) => {
@@ -418,19 +470,19 @@ pub fn refresh(done: impl FnOnce(Summary) + Send + 'static) {
 }
 
 thread_local! {
-    static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// When this process last started a check (Unix seconds).
+    static LAST: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
     static LAUNCHED: Instant = Instant::now();
 }
 
 /// Called from the minute check: once a day, starting ten minutes after launch.
 pub fn maybe_refresh() {
     let up = LAUNCHED.with(|l| l.elapsed());
-    let due = LAST.with(|l| {
-        l.get()
-            .is_none_or(|t| t.elapsed() > Duration::from_secs(24 * 3600))
-    });
-    if up > Duration::from_secs(600) && due {
-        LAST.with(|l| l.set(Some(Instant::now())));
+    let now = util::unix_now();
+    // A check that failed also waits a day.
+    let last = KNOWN.with(|k| k.borrow().checked_at).max(LAST.get());
+    if up > Duration::from_secs(600) && !(0..DAILY).contains(&(now - last)) {
+        LAST.set(now);
         refresh(|_| {});
     }
 }
@@ -439,66 +491,107 @@ pub fn maybe_refresh() {
 mod tests {
     use super::*;
 
+    fn suspect(name: &str, keys: &[&str]) -> Suspect {
+        Suspect {
+            name: name.into(),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            serious: false,
+        }
+    }
+
     #[test]
-    fn merge_keeps_known_values() {
-        let mut a = Summary {
+    fn learning_keeps_what_the_news_leaves_out() {
+        let mut k = Known::default();
+        k.learn(Summary {
             junk_selected: Some(5),
-            junk_total: Some(9),
             updates: Some(vec!["Zoom".into()]),
-            suspicious: None,
-        };
-        a.merge(Summary {
-            suspicious: Some(vec![Suspect {
-                name: "helper".into(),
-                keys: vec!["k".into()],
-            }]),
+            backup: Some(7),
             ..Summary::default()
         });
-        assert_eq!(a.junk_selected, Some(5));
-        assert_eq!(a.updates.as_deref(), Some(&["Zoom".to_string()][..]));
-        assert_eq!(a.suspects(&[]), Some(vec!["helper".to_string()]));
+        k.learn(Summary {
+            suspicious: Some(vec![suspect("helper", &["k"])]),
+            ..Summary::default()
+        });
+        assert_eq!(k.summary.junk_selected, Some(5));
+        assert_eq!(k.summary.updates, Some(vec!["Zoom".to_string()]));
+        assert_eq!(k.summary.backup, Some(7));
+        assert_eq!(k.summary.suspects(&[]), [suspect("helper", &["k"])]);
     }
 
     #[test]
     fn ignored_items_drop_out_of_the_recommendation() {
         let s = Summary {
             suspicious: Some(vec![
-                Suspect {
-                    name: "helper".into(),
-                    keys: vec!["a".into(), "b".into()],
-                },
-                Suspect {
-                    name: "agent".into(),
-                    keys: vec!["c".into()],
-                },
+                suspect("helper", &["a", "b"]),
+                suspect("agent", &["c"]),
             ]),
             ..Summary::default()
         };
-        assert_eq!(s.suspects(&["c".into()]), Some(vec!["helper".to_string()]));
+        let left = |ignored: &[&str]| -> Vec<String> {
+            let ignored: Vec<String> = ignored.iter().map(|k| k.to_string()).collect();
+            s.suspects(&ignored).into_iter().map(|s| s.name).collect()
+        };
+        assert_eq!(left(&["c"]), ["helper"]);
         // Every problem of an item has to be ignored.
-        assert_eq!(
-            s.suspects(&["a".into(), "c".into()]),
-            Some(vec!["helper".to_string()])
-        );
-        assert_eq!(
-            s.suspects(&["a".into(), "b".into(), "c".into()]),
-            Some(vec![])
-        );
-        assert_eq!(Summary::default().suspects(&[]), None);
+        assert_eq!(left(&["a", "c"]), ["helper"]);
+        assert!(left(&["a", "b", "c"]).is_empty());
     }
 
     #[test]
-    fn summary_round_trips_as_json() {
-        let s = Summary {
-            junk_selected: Some(12_000_000_000),
-            junk_total: Some(14_000_000_000),
-            updates: Some(vec![]),
-            suspicious: Some(vec![Suspect {
-                name: "x".into(),
-                keys: vec!["[\"item\",\"id\"]".into()],
-            }]),
+    fn only_startup_items_added_later_are_news() {
+        let items = |ids: &[&str]| Summary {
+            logins_read: ids.iter().any(|id| id.starts_with("btm:")),
+            startup: Some(
+                ids.iter()
+                    .map(|id| Entry {
+                        id: id.to_string(),
+                        name: id.to_string(),
+                    })
+                    .collect(),
+            ),
+            ..Summary::default()
         };
-        let line = serde_json::to_string(&s).unwrap();
-        assert_eq!(serde_json::from_str::<Summary>(&line).unwrap(), s);
+        let mut k = Known::default();
+        let mut news = |s: Summary| -> Vec<String> {
+            k.learn(s);
+            k.new_startup.iter().map(|e| e.id.clone()).collect()
+        };
+        assert!(news(items(&[])).is_empty(), "the first scan");
+        assert_eq!(news(items(&["launchd:a"])), ["launchd:a"]);
+        k.new_startup.clear();
+        let mut news = |s: Summary| -> Vec<String> {
+            k.learn(s);
+            k.new_startup.iter().map(|e| e.id.clone()).collect()
+        };
+        assert_eq!(news(items(&["launchd:a", "launchd:b"])), ["launchd:b"]);
+        // Full Disk Access arrives: the login items were there all along.
+        let all = ["launchd:a", "launchd:b", "btm:c"];
+        assert_eq!(news(items(&all)), ["launchd:b"]);
+        assert_eq!(news(items(&["launchd:a", "btm:c", "btm:d"])), ["btm:d"]);
+        // Shown in Startup items, or coming back: not news.
+        let seen = Summary {
+            startup_seen: true,
+            ..items(&["launchd:a", "btm:c", "btm:d"])
+        };
+        assert!(news(seen).is_empty());
+        assert!(news(items(&all)).is_empty());
+    }
+
+    #[test]
+    fn what_is_known_round_trips_as_json() {
+        let k = Known {
+            summary: Summary {
+                junk_selected: Some(12_000_000_000),
+                updates: Some(vec![]),
+                suspicious: Some(vec![suspect("x", &["[\"item\",\"id\"]"])]),
+                ..Summary::default()
+            },
+            checked_at: 1_792_922_400,
+            startup: vec!["launchd:a".into()],
+            scanned: [true, false],
+            new_startup: vec![],
+        };
+        let json = serde_json::to_string(&k).unwrap();
+        assert_eq!(serde_json::from_str::<Known>(&json).unwrap(), k);
     }
 }

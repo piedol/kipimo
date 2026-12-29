@@ -37,7 +37,7 @@ impl Roots {
     /// The real locations on this Mac.
     pub fn system() -> Roots {
         // A synthetic Mac (development builds): its folders only, no live launchd databases.
-        if let Some(root) = crate::fake_root() {
+        if let Some(root) = kipimo_core::fake_root() {
             return Roots {
                 user_agents: home_dir().join("Library/LaunchAgents"),
                 system_agents: root.join("Library/LaunchAgents"),
@@ -71,23 +71,9 @@ impl Roots {
     }
 }
 
-/// The user's home folder (`$HOME`, else the password database).
+/// The user's home folder.
 pub(crate) fn home_dir() -> PathBuf {
-    if let Some(home) = crate::fake_home() {
-        return home;
-    }
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(home);
-    }
-    // SAFETY: getpwuid returns a pointer into static storage or NULL.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_dir.is_null() {
-            let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
-            return PathBuf::from(dir.to_string_lossy().into_owned());
-        }
-    }
-    PathBuf::from("/var/empty")
+    kipimo_core::home_dir().unwrap_or_else(|| PathBuf::from("/var/empty"))
 }
 
 /// What to scan.
@@ -211,8 +197,14 @@ where
     let mut warnings = Vec::new();
     let roots = &options.roots;
 
-    let (btm_db, btm_source) = load_btm(roots, options.sfltool_fallback, live, &mut warnings);
     let user_uuid = options.btm_user_uuid.clone().or_else(|| live.user_uuid());
+    let (btm_db, btm_source) = load_btm(
+        roots,
+        user_uuid.as_deref(),
+        options.sfltool_fallback,
+        live,
+        &mut warnings,
+    );
     let legacy = btm_db
         .as_ref()
         .map(|db| db.legacy_by_plist(user_uuid.as_deref()))
@@ -245,7 +237,12 @@ where
         match launchd::list_plists(dir) {
             Ok(paths) => {
                 for path in paths {
-                    pending.push(launchd_item(launchd::read_job(&path), kind, scope, &ctx));
+                    let job = launchd::read_job(&path);
+                    // An empty definition starts nothing. Google leaves some on purpose, so
+                    // that its old updater can't come back.
+                    if !job.empty {
+                        pending.push(launchd_item(job, kind, scope, &ctx));
+                    }
                 }
             }
             Err(e) => warnings.push(format!("can't list {}: {e}", dir.display())),
@@ -303,6 +300,7 @@ where
 
 fn load_btm(
     roots: &Roots,
+    user: Option<&str>,
     sfltool_fallback: bool,
     live: &dyn Live,
     warnings: &mut Vec<String>,
@@ -310,22 +308,18 @@ fn load_btm(
     let Some(dir) = &roots.btm_dir else {
         return (None, BtmSource::Unavailable("not requested".into()));
     };
-    // Without Full Disk Access, macOS refuses the folder (EPERM) though its mode allows reading.
-    let mut no_access = false;
-    let mut unreadable = |what: &Path, e: std::io::Error| {
-        no_access |= e.kind() == std::io::ErrorKind::PermissionDenied;
-        format!("can't read {}: {e}", what.display())
-    };
-    let from_db = match btm::database_path(dir) {
-        Ok(Some(path)) => match std::fs::read(&path) {
-            Ok(bytes) => btm::parse_database(&bytes).map(|db| (db, path.clone())),
-            Err(e) => Err(unreadable(&path, e)),
-        },
-        Ok(None) => Err(format!("no BackgroundItems database in {}", dir.display())),
-        Err(e) => Err(unreadable(dir, e)),
-    };
-    let db_error = match from_db {
-        Ok((db, path)) => return (Some(db), BtmSource::Database(path)),
+    let btm::LoadError {
+        no_access,
+        reason: db_error,
+    } = match btm::load(dir, user) {
+        Ok((db, skipped)) => {
+            warnings.extend(
+                skipped
+                    .iter()
+                    .map(|e| format!("Background Task Management: {e}")),
+            );
+            return (Some(db), BtmSource::Database(dir.clone()));
+        }
         Err(e) => e,
     };
     let failed = |reason: String| {
@@ -380,8 +374,8 @@ fn present(path: &Path) -> bool {
 fn owner_for_program(program: Option<&Path>) -> Option<OwnerApp> {
     let program = program?;
     let resolved = std::fs::canonicalize(program).unwrap_or_else(|_| program.to_path_buf());
-    launchd::enclosing_app(&resolved)
-        .or_else(|| launchd::enclosing_app(program))
+    kipimo_core::enclosing_app(&resolved)
+        .or_else(|| kipimo_core::enclosing_app(program))
         .map(|app| owner::owner_from_app_path(&app))
 }
 
@@ -999,10 +993,7 @@ pub(crate) mod tests {
         };
         let live = FakeLive::default();
         let inv = scan_with(&options, &live, &AtomicBool::new(false), |_, _| {});
-        assert_eq!(
-            inv.btm_source,
-            BtmSource::Database(btm_dir.join("BackgroundItems-v16.btm"))
-        );
+        assert_eq!(inv.btm_source, BtmSource::Database(btm_dir));
 
         let ids: Vec<&str> = inv.items.iter().map(|i| i.id.as_str()).collect();
         // The enabled app, the login-item helper, the bundled agent and the bundled daemon...

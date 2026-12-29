@@ -1,17 +1,18 @@
 //! Clean up (tool A): junk categories with size, risk and default tick; expand
 //! a category to its items; "Clean" moves the ticked items to the Trash and
-//! lists what happened to each. The Trash is reported only: "Empty Trash…"
-//! opens it in Finder, which asks before erasing.
+//! lists what happened to each. "Empty Trash…" erases what is in the Trash,
+//! after asking. A right-click on an item keeps it out of every later scan.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use kipimo_clean::{
-    CategoryAction, CategoryId, CategoryInfo, CategoryReport, CleanProgress, CleanReport, Env,
-    JunkItem, JunkReport, Risk, ScanEvent, ScanOptions,
+    CategoryAction, CategoryId, CategoryInfo, CategoryReport, CleanProgress, CleanReport, JunkItem,
+    JunkReport, Risk, ScanEvent, ScanOptions, SkipReason, SkippedEntry,
 };
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
@@ -26,7 +27,7 @@ use crate::page::{self, Footer, Header, MARGIN, Priority, post};
 use crate::tools_window::ToolPage;
 use crate::ui::rect;
 use crate::widgets::{Banner, Targets, Tint};
-use crate::{format, insights};
+use crate::{busy, format, insights, settings};
 
 pub struct Page;
 
@@ -52,12 +53,15 @@ impl ToolPage for Page {
 enum Msg {
     Scan,
     Event(u64, ScanEvent),
-    Scanned(u64, Result<JunkReport, String>),
+    Scanned(u64, Result<(JunkReport, HashMap<String, PathBuf>), String>),
     List(ListEvent),
     Clean,
     Cleaning(u64, CleanProgress),
     Cleaned(u64, Result<CleanReport, String>),
     EmptyTrash,
+    TrashEmptied,
+    /// Quit every app whose files are in use, then scan again.
+    QuitApps,
     FullDiskAccess,
 }
 
@@ -66,6 +70,7 @@ enum Phase {
     Idle,
     Scanning,
     Cleaning,
+    Quitting,
     Results,
 }
 
@@ -81,6 +86,7 @@ struct State {
     scan_button: Retained<NSButton>,
     clean_button: Retained<NSButton>,
     trash_button: Retained<NSButton>,
+    quit_button: Retained<NSButton>,
     _targets: Targets,
     body: NSRect,
     infos: Vec<CategoryInfo>,
@@ -90,6 +96,8 @@ struct State {
     /// Not scanned: reading them would make macOS ask for access to another app's data.
     excluded: Vec<CategoryId>,
     results: Option<CleanReport>,
+    /// The bundles of running apps, by the name a skipped item gives them.
+    open_apps: HashMap<String, PathBuf>,
 }
 
 thread_local! {
@@ -133,6 +141,7 @@ fn build(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
     let body = page::body(w, h, 0.0);
     let list = List::new(mtm, body, 40.0, |e| post(handle, Msg::List(e)));
     list.set_empty_text(&tr("Scanning…"));
+    list.set_commands(commands);
     list.add_to(&root);
     let mut footer = Footer::new(mtm, &root, w, h);
     let clean_button = footer.button(mtm, &root, &tr("Clean"), &mut targets, || {
@@ -142,6 +151,10 @@ fn build(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
         post(handle, Msg::EmptyTrash)
     });
     trash_button.setEnabled(false);
+    let quit_button = footer.button(mtm, &root, &tr("Quit Open Apps…"), &mut targets, || {
+        post(handle, Msg::QuitApps)
+    });
+    quit_button.setHidden(true);
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
             ticket: super::next_generation(),
@@ -155,6 +168,7 @@ fn build(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
             scan_button,
             clean_button,
             trash_button,
+            quit_button,
             _targets: targets,
             body,
             infos: Vec::new(),
@@ -163,6 +177,7 @@ fn build(mtm: MainThreadMarker, frame: NSRect) -> Retained<NSView> {
             ticked: HashSet::new(),
             excluded: Vec::new(),
             results: None,
+            open_apps: HashMap::new(),
         })
     });
     refresh();
@@ -175,7 +190,7 @@ pub fn demo(arg: &str) {
     // `run`: clean what's ticked without the dialog, to check Put Back end to end. Only on a
     // synthetic Mac (a fake home on a disk image), never on the real one.
     if arg == "run" {
-        if kipimo_clean::fake_home().is_some() {
+        if kipimo_core::fake_home().is_some() {
             clean_with(false);
         } else {
             crate::util::log("demo/clean/run needs KIPIMO_FAKE_HOME");
@@ -238,7 +253,8 @@ fn handle(msg: Msg) {
                 }
                 st.phase = Phase::Idle;
                 match r {
-                    Ok(report) => {
+                    Ok((report, open_apps)) => {
+                        st.open_apps = open_apps;
                         st.header.busy(
                             false,
                             &trf(
@@ -252,7 +268,7 @@ fn handle(msg: Msg) {
                                 ],
                             ),
                         );
-                        insights::junk_scanned(report.selected_bytes, report.total_bytes);
+                        insights::junk_scanned(report.selected_bytes);
                     }
                     Err(e) => st.header.busy(false, &e),
                 }
@@ -287,7 +303,7 @@ fn handle(msg: Msg) {
                         st.header.busy(
                             false,
                             &trf(
-                                "Freed {size}",
+                                "Moved {size} to the Trash",
                                 &[("size", &format::bytes(report.moved_bytes))],
                             ),
                         );
@@ -298,18 +314,7 @@ fn handle(msg: Msg) {
                             .filter(|r| r.moved())
                             .map(|r| &r.path)
                             .collect();
-                        let (mut selected, mut total) = (0, 0);
-                        for c in st.reports.values() {
-                            for i in c.items.iter().filter(|i| !moved.contains(&i.path)) {
-                                total += i.bytes;
-                                if i.default_selected
-                                    && c.info.action == CategoryAction::MoveToTrash
-                                {
-                                    selected += i.bytes;
-                                }
-                            }
-                        }
-                        insights::junk_scanned(selected, total);
+                        report_left(st, &moved);
                         st.results = Some(report);
                         st.phase = Phase::Results;
                     }
@@ -321,24 +326,207 @@ fn handle(msg: Msg) {
             });
             refresh();
         }
-        Msg::EmptyTrash => {
-            // Finder empties it, with its own confirmation. Kipimo only opens the window.
-            crate::actions::run(crate::actions::Action::OpenTrash);
-            page::inform(
-                &tr("Empty the Trash in Finder"),
-                &tr(
-                    "Kipimo opened the Trash. Click Empty at the top right of the window; Finder asks before it erases anything.",
-                ),
-            );
+        Msg::EmptyTrash => crate::empty_trash::ask(|| post(handle, Msg::TrashEmptied)),
+        Msg::TrashEmptied => {
+            with(|st| {
+                if let Some(t) = st.reports.get_mut(&CategoryId::Trash) {
+                    t.total_bytes = crate::background::trash_bytes().unwrap_or(0);
+                }
+            });
+            refresh();
+        }
+        Msg::QuitApps => {
+            if let Some(apps) = with(|st| quittable(st)) {
+                quit(apps);
+            }
         }
         Msg::FullDiskAccess => page::open_full_disk_access(),
     }
 }
 
+/// What's still there besides `gone`, for the suggestion.
+fn report_left(st: &State, gone: &HashSet<&PathBuf>) {
+    let mut selected = 0;
+    for c in st.reports.values() {
+        for i in c.items.iter().filter(|i| !gone.contains(&i.path)) {
+            if i.default_selected && c.info.action == CategoryAction::MoveToTrash {
+                selected += i.bytes;
+            }
+        }
+    }
+    insights::junk_scanned(selected);
+}
+
+/// These read the Desktop, Documents, Downloads or other apps' containers: without Full Disk
+/// Access, macOS would ask about each.
+const NEED_FULL_DISK_ACCESS: [CategoryId; 4] = [
+    CategoryId::ProjectBuilds,
+    CategoryId::Installers,
+    CategoryId::GoneApps,
+    CategoryId::MailDownloads,
+];
+
+/// What every scan looks for, here and in the daily check.
+pub fn scan_options(full_disk_access: bool) -> ScanOptions {
+    let mut opts = ScanOptions {
+        excluded: settings::excluded_paths(),
+        ..ScanOptions::default()
+    };
+    if !full_disk_access {
+        opts.categories
+            .retain(|c| !NEED_FULL_DISK_ACCESS.contains(c));
+    }
+    opts
+}
+
+// ── A row's shortcut menu ──────────────────────────────────────────────────
+
+const SHOW: isize = 1;
+const EXCLUDE: isize = 2;
+const INCLUDE: isize = 3;
+const QUIT: isize = 4;
+
+enum Entry<'a> {
+    Item(&'a JunkItem),
+    Skipped(&'a SkippedEntry),
+}
+
+/// The item a row stands for (none for a category).
+fn entry(st: &State, key: usize) -> Option<(CategoryId, Entry<'_>)> {
+    let sub = key & ((1 << 20) - 1);
+    let id = st.infos.get(key >> 20)?.id;
+    let report = st.reports.get(&id)?;
+    let entry = if sub >= SKIP {
+        Entry::Skipped(report.skipped.get(sub - SKIP)?)
+    } else {
+        Entry::Item(report.items.get(sub.checked_sub(ITEM)?)?)
+    };
+    Some((id, entry))
+}
+
+fn commands(key: usize) -> Vec<(String, isize)> {
+    with(|st| {
+        if st.phase != Phase::Idle {
+            return Vec::new();
+        }
+        let mut out = match entry(st, key) {
+            None => return Vec::new(),
+            Some((_, Entry::Item(_))) => vec![(tr("Never Clean This"), EXCLUDE)],
+            Some((_, Entry::Skipped(s))) => match &s.reason {
+                SkipReason::Excluded => vec![(tr("Allow Cleaning This"), INCLUDE)],
+                SkipReason::InUse { app } if st.open_apps.contains_key(app) => {
+                    vec![(trf("Quit {app}…", &[("app", app)]), QUIT)]
+                }
+                _ => Vec::new(),
+            },
+        };
+        out.push((tr("Show in Finder"), SHOW));
+        out
+    })
+    .unwrap_or_default()
+}
+
+fn command(key: usize, tag: isize) {
+    let Some((id, path, app)) = with(|st| {
+        let (id, entry) = entry(st, key)?;
+        Some(match entry {
+            Entry::Item(i) => (id, i.path.clone(), None),
+            Entry::Skipped(s) => {
+                let app = match &s.reason {
+                    SkipReason::InUse { app } => {
+                        st.open_apps.get(app).map(|b| (app.clone(), b.clone()))
+                    }
+                    _ => None,
+                };
+                (id, s.path.clone(), app)
+            }
+        })
+    })
+    .flatten() else {
+        return;
+    };
+    match tag {
+        SHOW => page::reveal(&[path]),
+        EXCLUDE => exclude(id, &path),
+        INCLUDE => {
+            settings::set_excluded(&path, false);
+            scan();
+        }
+        QUIT => quit(app.into_iter().collect()),
+        _ => {}
+    }
+}
+
+/// Keep an item out of this scan and every later one.
+fn exclude(id: CategoryId, path: &Path) {
+    settings::set_excluded(path, true);
+    with(|st| {
+        st.ticked.remove(path);
+        if let Some(r) = st.reports.get_mut(&id)
+            && let Some(i) = r.items.iter().position(|i| i.path == path)
+        {
+            let item = r.items.remove(i);
+            r.total_bytes = r.total_bytes.saturating_sub(item.bytes);
+            r.skipped.push(SkippedEntry {
+                path: item.path,
+                label: item.label,
+                reason: SkipReason::Excluded,
+                bytes: None,
+            });
+        }
+        report_left(st, &HashSet::new());
+    });
+    refresh();
+}
+
+// ── Quitting apps to clean their caches ────────────────────────────────────
+
+/// Open apps whose files were skipped: names and bundles.
+fn quittable(st: &State) -> Vec<(String, PathBuf)> {
+    let mut apps: Vec<_> = st
+        .reports
+        .values()
+        .flat_map(|r| &r.skipped)
+        .filter_map(|s| match &s.reason {
+            SkipReason::InUse { app } => Some((app.clone(), st.open_apps.get(app)?.clone())),
+            _ => None,
+        })
+        .collect();
+    apps.sort();
+    apps.dedup();
+    apps
+}
+
+fn quit(apps: Vec<(String, PathBuf)>) {
+    if !super::confirm_quit(&apps) {
+        return;
+    }
+    let started = with(|st| {
+        if st.phase != Phase::Idle {
+            return false;
+        }
+        st.phase = Phase::Quitting;
+        st.header.busy(true, &tr("Waiting for apps to quit…"));
+        true
+    });
+    if started != Some(true) {
+        return;
+    }
+    refresh();
+    let bundles: Vec<PathBuf> = apps.into_iter().map(|(_, bundle)| bundle).collect();
+    busy::quit_all(&bundles, Duration::from_secs(20), || {
+        with(|st| st.phase = Phase::Idle);
+        post(handle, Msg::Scan);
+    });
+}
+
 fn scan() {
     let fda = page::full_disk_access();
     let Some((ticket, cancel, opts)) = with(|st| {
-        if matches!(st.phase, Phase::Scanning | Phase::Cleaning) {
+        if matches!(
+            st.phase,
+            Phase::Scanning | Phase::Cleaning | Phase::Quitting
+        ) {
             return None;
         }
         st.cancel.store(true, Ordering::Relaxed);
@@ -350,15 +538,12 @@ fn scan() {
         st.reports.clear();
         st.ticked.clear();
         st.results = None;
-        let mut opts = ScanOptions::default();
-        // Mail keeps its downloads in its own container; without Full Disk Access,
-        // reading there makes macOS ask about "data from other apps".
-        st.excluded = if fda == Some(false) {
-            vec![CategoryId::MailDownloads]
-        } else {
-            Vec::new()
-        };
-        opts.categories.retain(|c| !st.excluded.contains(c));
+        st.open_apps.clear();
+        let opts = scan_options(fda != Some(false));
+        st.excluded = CategoryId::ALL
+            .into_iter()
+            .filter(|c| !opts.categories.contains(c))
+            .collect();
         st.header.busy(true, &tr("Scanning…"));
         Some((st.ticket, st.cancel.clone(), opts))
     })
@@ -369,13 +554,13 @@ fn scan() {
     page::spawn(
         Priority::User,
         move || {
-            let env = Env::current_user().map_err(|e| engine_text::text(&e.to_string()))?;
-            Ok::<_, String>(kipimo_clean::scan_junk(
-                &env,
-                &opts,
-                &mut |e| post(handle, Msg::Event(ticket, e)),
-                &cancel,
-            ))
+            let env = super::env()?;
+            let on_event = &mut |e| post(handle, Msg::Event(ticket, e));
+            let report = kipimo_clean::scan_junk(&env, &opts, on_event, &cancel);
+            let open = env.running.snapshot().into_iter();
+            let open = open.filter(|a| busy::can_quit(&a.bundle_path));
+            let open = open.filter_map(|a| Some((a.name?, a.bundle_path)));
+            Ok::<_, String>((report, open.collect()))
         },
         move |r| post(handle, Msg::Scanned(ticket, r.and_then(|r| r))),
     );
@@ -436,8 +621,8 @@ fn clean_with(confirm: bool) {
         Priority::User,
         move || {
             let _moving = crate::trash_guard::moving();
-            let env = Env::current_user().map_err(|e| engine_text::text(&e.to_string()))?;
-            let opts = ScanOptions::default();
+            let env = super::env()?;
+            let opts = scan_options(true);
             Ok::<_, String>(kipimo_clean::clean(
                 &env,
                 &items,
@@ -451,6 +636,9 @@ fn clean_with(confirm: bool) {
 }
 
 fn list_event(e: ListEvent) {
+    if let ListEvent::Menu(key, tag) = e {
+        return command(key, tag);
+    }
     with(|st| {
         if st.phase != Phase::Idle {
             return;
@@ -458,7 +646,7 @@ fn list_event(e: ListEvent) {
         let (k, toggle) = match e {
             ListEvent::Toggle(k) => (k, true),
             ListEvent::Disclose(k) | ListEvent::DoubleClick(k) => (k, false),
-            ListEvent::Select(_) => return,
+            ListEvent::Select(_) | ListEvent::Menu(..) => return,
         };
         let ci = k >> 20;
         let sub = k & ((1 << 20) - 1);
@@ -500,6 +688,9 @@ fn symbol(id: CategoryId) -> &'static str {
         CategoryId::XcodeDeviceSupport => "iphone",
         CategoryId::XcodeSimulators => "ipad.and.iphone",
         CategoryId::DeveloperCaches => "terminal",
+        CategoryId::ProjectBuilds => "folder.badge.gearshape",
+        CategoryId::Installers => "opticaldisc",
+        CategoryId::GoneApps => "questionmark.app.dashed",
         CategoryId::MailDownloads => "envelope",
         CategoryId::IosBackups => "externaldrive",
         CategoryId::Trash => "trash",
@@ -526,12 +717,15 @@ fn rows(st: &State) -> Vec<Row> {
         let mut row = Row::new(cat_key(ci), engine_text::category_title(info.id));
         row.icon = Some(Icon::Symbol(symbol(info.id), Tint::Secondary));
         row.disclosure_space = true;
-        let trash = info.action == CategoryAction::EmptyTrashInFinder;
+        let trash = info.action == CategoryAction::EmptyTrash;
         if !trash {
+            // Room for the tick it gets once it has been scanned.
+            row.check = Some(Check::Off);
+            row.check_enabled = false;
             row.badges.push(risk_badge(info.risk));
         }
         if st.excluded.contains(&info.id) {
-            row.subtitle = tr("Needs Full Disk Access (Mail keeps these in its own container)");
+            row.subtitle = tr("Needs Full Disk Access");
             row.dim = true;
             row.value = "–".into();
             out.push(row);
@@ -555,7 +749,7 @@ fn rows(st: &State) -> Vec<Row> {
             row.value = "–".into();
         } else if trash {
             row.subtitle = if report.total_bytes > 0 {
-                tr("Empty it in Finder, which asks before erasing")
+                tr("Erased for good when you empty it")
             } else {
                 tr("Empty")
             };
@@ -643,17 +837,18 @@ fn refresh() {
             .collect();
         if unreadable.is_empty() {
             st.banner.view.setHidden(true);
-            st.list.scroll.setFrame(st.body);
+            crate::widgets::set_top(&st.list.scroll, st.body.origin.y);
         } else {
-            st.banner.set_message(&trf(
-                "{categories} need Full Disk Access. Allow it in System Settings and scan again.",
-                &[("categories", &unreadable.join(", "))],
-            ));
+            st.banner.set_message(&if unreadable.len() > 2 {
+                tr("Some categories need Full Disk Access. Allow it in System Settings and scan again.")
+            } else {
+                trf(
+                    "{categories} need Full Disk Access. Allow it in System Settings and scan again.",
+                    &[("categories", &unreadable.join(", "))],
+                )
+            });
             st.banner.view.setHidden(false);
-            let mut f = st.body;
-            f.origin.y += 52.0;
-            f.size.height -= 52.0;
-            st.list.scroll.setFrame(f);
+            crate::widgets::set_top(&st.list.scroll, st.body.origin.y + 52.0);
         }
         if st.phase == Phase::Results {
             let r = st
@@ -662,12 +857,12 @@ fn refresh() {
                 .map(|r| r.results.clone())
                 .unwrap_or_default();
             st.list.set_rows(super::result_rows(&r, 1));
-            let freed = st.results.as_ref().map(|r| r.moved_bytes).unwrap_or(0);
+            let moved = st.results.as_ref().map(|r| r.moved_bytes).unwrap_or(0);
             crate::widgets::set_text(
                 &st.footer.text,
                 &trf(
-                    "Freed {size}. Put Back in Finder restores any item.",
-                    &[("size", &format::bytes(freed))],
+                    "{size} moved to the Trash. Empty it to get the space back.",
+                    &[("size", &format::bytes(moved))],
                 ),
             );
             st.clean_button.setEnabled(false);
@@ -702,6 +897,8 @@ fn refresh() {
         st.trash_button
             .setEnabled(trash > 0 && st.phase == Phase::Idle);
         st.scan_button
-            .setEnabled(!matches!(st.phase, Phase::Scanning | Phase::Cleaning));
+            .setEnabled(matches!(st.phase, Phase::Idle | Phase::Results));
+        st.quit_button
+            .setHidden(st.phase != Phase::Idle || quittable(st).is_empty());
     });
 }

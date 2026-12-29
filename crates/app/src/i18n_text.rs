@@ -217,11 +217,7 @@ mod tests {
     fn source_keys() -> BTreeMap<String, String> {
         let root = root();
         let mut files = Vec::new();
-        for dir in ["crates"] {
-            if root.join(dir).is_dir() {
-                rust_files(&root.join(dir), &mut files);
-            }
-        }
+        rust_files(&root.join("crates"), &mut files);
         // The translation modules only mention the calls in comments and in this scanner.
         files.retain(|f| {
             !f.file_name()

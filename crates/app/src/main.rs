@@ -6,16 +6,20 @@ mod actions;
 mod app;
 mod attention;
 mod background;
+mod busy;
 mod commands;
 mod drives;
+mod empty_trash;
 mod engine_text;
 mod format;
 mod i18n;
 mod i18n_text;
 mod ignore;
 mod insights;
+mod install;
 mod leftover_check;
 mod list;
+mod maintenance;
 mod notify;
 mod page;
 mod pages;
@@ -34,6 +38,7 @@ mod tools_process;
 mod tools_window;
 mod trash_guard;
 mod trash_watch;
+mod treemap;
 mod ui;
 // Shared with piedol's other Mac apps and copied as it is, in their formatting.
 #[rustfmt::skip]
@@ -46,12 +51,12 @@ mod widgets;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 compile_error!("Kipimo is built for Apple silicon Macs only (aarch64-apple-darwin).");
 
-/// Development builds on a synthetic Mac (`KIPIMO_FAKE_HOME`, see `kipimo_clean::fake_home`):
+/// Development builds on a synthetic Mac (`KIPIMO_FAKE_HOME`, see `kipimo_core::fake_home`):
 /// the fake home must be on its own volume (a disk image), so anything moved to the Trash
 /// lands in that volume's Trash, never in the user's.
 fn check_fake_home() {
     use std::os::unix::fs::MetadataExt;
-    let Some(fake) = kipimo_clean::fake_home() else {
+    let Some(fake) = kipimo_core::fake_home() else {
         return;
     };
     let dev = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.dev()).ok();
@@ -126,8 +131,8 @@ fn main() {
 }
 
 /// Info.plist's `LSEnvironment` turns on the space-efficient allocator, which
-/// lets the memory the panel and windows free go back to macOS (idle footprint
-/// about 9 MB at launch and 14 MB after use, against 13 and 23+ without it).
+/// lets the memory the panel and windows free go back to macOS (the
+/// README has the figures).
 /// If a launch path skipped `LSEnvironment`, set it and re-exec this same
 /// binary before anything else runs. Only for the app bundle, not dev runs.
 fn ensure_space_efficient_malloc() {

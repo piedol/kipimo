@@ -330,7 +330,7 @@ fn every_category_is_found() {
     assert_eq!(skipped(backups, "New Phone backup"), SkipReason::Recent);
 
     let trash = cat(&r, CategoryId::Trash);
-    assert_eq!(trash.info.action, CategoryAction::EmptyTrashInFinder);
+    assert_eq!(trash.info.action, CategoryAction::EmptyTrash);
     assert_eq!(trash.items.len(), 1);
     assert!(trash.total_bytes >= 44_000);
     assert_eq!(trash.selected_bytes, 0);

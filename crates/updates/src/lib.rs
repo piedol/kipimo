@@ -1,8 +1,8 @@
 //! Tool F: app updates. Finds newer versions from each app's update feed and the App Store.
 //!
 //! The update check only reports: it never downloads or installs anything. Every network call
-//! is a read-only GET of a public feed. The one exception is [`download`], which Startup
-//! items' Download and Replace calls when the user asks it to fetch an app's own download.
+//! is a read-only GET of a public feed. The one exception is [`download`], for when the user asks
+//! Kipimo to install an app's own download.
 //!
 //! # Public API
 //!
@@ -40,8 +40,8 @@
 //!
 //! - [`reinstall_route`]`(&InstalledApp, Option<&AppUpdate>, store_id) -> `[`Route`]: the
 //!   App Store page ([`store_id`] reads the item id from Spotlight's
-//!   `kMDItemAppStoreAdamID`, offline), the download the app's feed points at (with `zip`
-//!   set for a `.zip`), the developer's site ([`developer_site`]: a GitHub repository, VS
+//!   `kMDItemAppStoreAdamID`, offline), the download the app's feed points at (with
+//!   `archive` set for a `.zip` or `.dmg`), the developer's site ([`developer_site`]: a GitHub repository, VS
 //!   Code's `downloadUrl`, the feed's server), or nothing ([`Route::Finder`]).
 //! - [`download`]`(url, dest, &DownloadOptions, &cancel, progress)`: streams one file to
 //!   disk (redirects followed, system proxy per hop, 4 GB cap, 30 s stall timeout).
@@ -51,8 +51,7 @@
 //! `CheckFailed { reason }`), the `latest` [`Release`] (display version, build, minimum
 //! macOS, release-notes URL, download or `macappstore://` link, date), `critical`, and an
 //! [`UpdaterHint`] (text, plus a URL to open such as the App Store's Updates page) where the
-//! app's own updater is the way to install. [`UpdateReport::counts`] gives the badge numbers;
-//! [`UpdateReport::updates`] the apps to list.
+//! app's own updater is the way to install. [`UpdateReport::counts`] gives the badge numbers.
 //!
 //! Failures: network trouble (timeouts, HTTP 5xx/429) isn't cached and is retried on the
 //! next run; definite answers (HTTP 404, unreadable feed, not in the App Store) are cached
@@ -81,8 +80,6 @@
 //!   requests to one host, macOS system proxy (HTTP/HTTPS/SOCKS; PAC isn't evaluated),
 //!   generic `User-Agent: Kipimo/<version>`, no cookies or system profile.
 
-use std::path::PathBuf;
-
 mod appcast;
 mod appstore;
 mod cache;
@@ -106,7 +103,10 @@ use std::sync::atomic::AtomicBool;
 pub use check::{CheckOptions, check_updates, default_cache_path};
 pub use discover::{DiscoverOptions, discover_apps, read_app};
 pub use download::{DownloadOptions, download};
-pub use reinstall::{Route, developer_site, is_zip, route as reinstall_route, store_id, store_url};
+pub use reinstall::{
+    Route, developer_site, installable, is_archive, route as reinstall_route, store_id, store_url,
+    unfit,
+};
 pub use system::{darwin_version, macos_version, region};
 pub use types::{
     AppUpdate, ElectronFeed, InstalledApp, Progress, Release, SelfUpdater, Status, StatusCounts,
@@ -122,26 +122,4 @@ pub fn scan(
 ) -> UpdateReport {
     let apps = discover_apps(discover);
     check_updates(&apps, check, progress, cancel)
-}
-
-/// Development builds only: `KIPIMO_FAKE_HOME` / `KIPIMO_FAKE_ROOT` stand in for the home
-/// folder and `/`, so the app can be exercised on a synthetic Mac (a throwaway disk image).
-/// Release builds ignore them.
-pub fn fake_home() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_HOME")
-}
-
-/// See [`fake_home`].
-pub fn fake_root() -> Option<PathBuf> {
-    dev_var("KIPIMO_FAKE_ROOT")
-}
-
-fn dev_var(name: &str) -> Option<PathBuf> {
-    if cfg!(debug_assertions) {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    } else {
-        None
-    }
 }

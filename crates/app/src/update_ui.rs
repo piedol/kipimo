@@ -50,7 +50,7 @@ const INSTALL: u8 = 1;
 const LATER: u8 = 2;
 const OK: u8 = 3;
 
-/// The notification's id and its `Action::Custom` name.
+/// The notification's id.
 const NOTIFICATION: &str = "update";
 
 thread_local! {
@@ -105,7 +105,6 @@ pub fn launched() {
     if let Some(v) = update::launched(&CONFIG) {
         util::log(format!("updated to Kipimo {v}"));
     }
-    crate::actions::register_custom(NOTIFICATION, |_| notification_clicked());
     start_schedule();
 }
 
@@ -429,11 +428,12 @@ fn present(alert: Retained<NSAlert>, buttons: &[(Retained<NSButton>, u8)]) {
     // The answer to a check arrives after the menu has closed, without fresh user input, and
     // macOS 14's cooperative activation then refuses `activate`, leaving the window behind
     // other apps' windows. The older call still brings it forward.
-    let app = ui::app(mtm);
-    app.activate();
-    #[allow(deprecated)]
-    app.activateIgnoringOtherApps(true);
-    window.makeKeyAndOrderFront(None);
+    if !ui::unseen() {
+        ui::activate();
+        #[allow(deprecated)]
+        ui::app(mtm).activateIgnoringOtherApps(true);
+    }
+    ui::show_window(&window);
     window.orderFrontRegardless();
     ALERT.with(|a| *a.borrow_mut() = Some(alert));
 }
@@ -599,13 +599,13 @@ fn announce(r: &Release) {
             &[("version", &current().to_string())],
         ),
         kind: Kind::Update,
-        action: Some(Action::Custom(NOTIFICATION.into())),
+        action: Some(Action::UpdateKipimo),
     });
 }
 
 /// A click on the notification or its Update… button. After a relaunch the release isn't
 /// known any more, so this checks again, like the menu item.
-fn notification_clicked() {
+pub fn notification_clicked() {
     crate::panel::close();
     menu_chosen();
 }

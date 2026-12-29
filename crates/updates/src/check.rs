@@ -81,7 +81,7 @@ impl Default for CheckOptions {
 
 /// The cache file Kipimo uses by default: `~/Library/Caches/top.piedol.kipimo/updates.json`.
 pub fn default_cache_path() -> Option<PathBuf> {
-    std::env::home_dir().map(|h| h.join("Library/Caches/top.piedol.kipimo/updates.json"))
+    kipimo_core::home_dir().map(|h| h.join("Library/Caches/top.piedol.kipimo/updates.json"))
 }
 
 pub(crate) fn now_secs() -> u64 {

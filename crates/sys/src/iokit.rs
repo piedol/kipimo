@@ -102,6 +102,15 @@ impl IoObject {
         }
     }
 
+    pub fn array(
+        &self,
+        key: &str,
+    ) -> Vec<objc2_core_foundation::CFRetained<objc2_core_foundation::CFType>> {
+        self.property(key)
+            .map(|v| cf::array(&v))
+            .unwrap_or_default()
+    }
+
     pub fn int(&self, key: &str) -> Option<i64> {
         self.property(key).and_then(|v| cf::int(&v))
     }
