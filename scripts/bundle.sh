@@ -26,7 +26,7 @@ IDENTITY=${KIPIMO_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | se
 
 # Keep build-machine paths (home folder, checkout) out of the binary's panic messages.
 # The encoded form separates flags with 0x1f, so paths with spaces work.
-export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$PWD=/kipimo"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo"$'\x1f'"--remap-path-prefix=$HOME/.rustup=/rustup"$'\x1f'"--remap-path-prefix=$PWD=/kipimo"
 cargo build --release --target aarch64-apple-darwin -p kipimo
 
 APP=dist/Kipimo.app

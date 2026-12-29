@@ -8,6 +8,7 @@
 
 # Current state
 - Live for users: Kipimo 0.5.0 (GitHub Releases, notarized zip and disk image; installed copies update from the zip). It holds everything planned as 0.2.6, 0.3, 0.4 and 0.5.
+- 0.5.0's program still contains paths of the Rust toolchain on the build machine; `scripts/bundle.sh` leaves them out from the next release on.
 - Releases are built, signed and notarized on the maintainer's Mac with `scripts/bundle.sh --notarize`; there is no CI.
 - Scope rules changed on 2026-12-29: Kipimo may empty the Trash after a confirmation and install updates whose signature it has checked. Still no root helper: one macOS password prompt per batch.
 - `crates/app/src/update/` and the `make-dmg` scripts are shared with other apps and stay identical there.
@@ -36,7 +37,7 @@
 - Clutter finds duplicates, look-alike photos, and large and old files; tests cover hard links, clones, changed files, stopping, and that one copy always stays. iCloud placeholders are skipped but have no test.
 - Privacy clears caches, cookies and history per browser and profile; tested on synthetic profiles, and a running browser is refused.
 - Maintenance has five tasks and quits busy programs. Its commands were tried partly by hand; no task has been run from the app yet (P3-07).
-- README, screenshots and all seven translations cover the new tools; the catalog test passes.
+- README, screenshots and all seven translations cover the new tools. 0.5.0 was published once for everything: the downloads match the notarized files, and a copy of 0.2.5 updated itself to it.
 
 ## Session 2026-12-29 (0.4: tools that act)
 - Clean up empties the Trash of every drive after a confirmation, and finds old installers, idle projects' build folders and leftovers of removed apps; checked on a synthetic home and a mounted test disk.
